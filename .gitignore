@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+venv/
+.venv/
+
+# Secrets & local runtime state
+.env
+assets/settings.json
+assets/screenshots/*.png
+
+# Large downloaded model weights (auto-downloaded on first run)
+models/*.task
+
+# Antigravity runtime hooks
+.github/modernize/

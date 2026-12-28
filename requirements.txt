@@ -1,0 +1,23 @@
+opencv-python>=4.9.0
+mediapipe>=0.10.14
+numpy>=1.26.0
+pillow>=10.0.0
+requests>=2.31.0
+python-dotenv>=1.0.0
+
+# Optional / Enhanced Windows & UI Integrations
+pyautogui>=0.9.54
+pynput>=1.7.6
+pywin32>=306; sys_platform == "win32"
+pycaw>=20240210; sys_platform == "win32"
+screen-brightness-control>=0.22.0; sys_platform == "win32"
+customtkinter>=5.2.2
+
+# Voice & TTS
+SpeechRecognition>=3.10.4
+pyttsx3>=2.90
+sounddevice>=0.4.6
+# faster-whisper>=1.0.3   # Optional offline Whisper speech-to-text
+
+# PDF Reading & AI SDKs (REST APIs already work via requests)
+pypdf>=4.0.0

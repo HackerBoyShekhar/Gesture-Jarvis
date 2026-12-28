@@ -1,0 +1,545 @@
+"""Gesture recognition, temporal swipe detection, mode management, and action dispatch."""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import deque
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, Deque, Dict, List, Optional, Tuple
+
+from app_launcher import AppLauncher
+from brightness import BrightnessController
+from config import AppConfig
+from drag_drop import DragDropController
+from file_manager import FileManager
+from hand_tracking import HandData
+from mouse_control import MouseController
+from screenshot import ScreenshotManager
+from volume import VolumeController
+
+
+class InteractionMode(str, Enum):
+    MOUSE = "MOUSE"
+    VOLUME = "VOLUME"
+    BRIGHTNESS = "BRIGHTNESS"
+    MEDIA = "MEDIA"
+    APPS = "APPS"
+    KEYBOARD = "KEYBOARD"
+
+
+@dataclass
+class GestureResult:
+    """Result emitted by GestureEngine for a single processed frame."""
+
+    mode: InteractionMode
+    gesture_name: str = "IDLE"
+    action_triggered: Optional[str] = None
+    hold_progress: float = 0.0
+    dragging: bool = False
+    cursor_pos: Optional[Tuple[int, int]] = None
+
+
+class GestureEngine:
+    """Stateful gesture recognizer and desktop action orchestrator."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        mouse: Optional[MouseController] = None,
+        file_manager: Optional[FileManager] = None,
+        volume: Optional[VolumeController] = None,
+        brightness: Optional[BrightnessController] = None,
+        launcher: Optional[AppLauncher] = None,
+        screenshot: Optional[ScreenshotManager] = None,
+        on_toggle_keyboard: Optional[Callable[[], bool]] = None,
+        on_keyboard_hover: Optional[Callable[[int, int], Optional[str]]] = None,
+        on_keyboard_press: Optional[Callable[[int, int], Optional[str]]] = None,
+        on_merge_folders: Optional[Callable[[], str]] = None,
+        on_event: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.config = config
+        self.mouse = mouse or MouseController(
+            frame_margin=config.frame_margin,
+            smoothing_min=config.cursor_smoothing_min,
+            smoothing_max=config.cursor_smoothing_max,
+            deadzone_px=config.cursor_deadzone_px,
+            dry_run=config.dry_run,
+        )
+        self.drag_drop = DragDropController(
+            mouse=self.mouse,
+            pinch_start_ratio=config.pinch_start_ratio,
+            pinch_release_ratio=config.pinch_release_ratio,
+            drag_hold_seconds=config.drag_hold_seconds,
+            drag_move_threshold_px=config.drag_move_threshold_px,
+            double_click_window_seconds=config.double_click_window_seconds,
+        )
+        self.file_manager = file_manager or FileManager(
+            mouse=self.mouse,
+            confirm_delete=config.confirm_delete,
+        )
+        self.volume = volume or VolumeController(mouse=self.mouse, dry_run=config.dry_run)
+        self.brightness = brightness or BrightnessController(dry_run=config.dry_run)
+        self.launcher = launcher or AppLauncher(
+            mouse=self.mouse,
+            apps_map=config.apps,
+            dry_run=config.dry_run,
+        )
+        self.screenshot = screenshot or ScreenshotManager(
+            output_dir=config.screenshots_dir,
+            dry_run=config.dry_run,
+        )
+
+        self.on_toggle_keyboard = on_toggle_keyboard
+        self.on_keyboard_hover = on_keyboard_hover
+        self.on_keyboard_press = on_keyboard_press
+        self.on_merge_folders = on_merge_folders
+        self.on_event = on_event
+
+        self.mode: InteractionMode = InteractionMode.MOUSE
+        self.keyboard_visible: bool = False
+
+        # Temporal buffers
+        self._palm_history: Deque[Tuple[float, float, float]] = deque(maxlen=12)
+        self._two_hand_history: Deque[Tuple[float, float]] = deque(maxlen=20)
+        self._prev_scroll_y: Optional[float] = None
+        self._hold_key: Optional[str] = None
+        self._hold_start: float = 0.0
+        self._cooldowns: Dict[str, float] = {}
+        self._keyboard_pinch_active: bool = False
+
+    def set_mode(self, mode: InteractionMode) -> None:
+        if self.mode != mode:
+            self.drag_drop.cancel()
+            self._reset_hold()
+            self._palm_history.clear()
+            self._two_hand_history.clear()
+            self._prev_scroll_y = None
+            self.mode = mode
+            self._emit(f"Mode switched to {mode.value}")
+
+    def _emit(self, msg: str) -> None:
+        if self.on_event is not None:
+            self.on_event(msg)
+
+    def _reset_hold(self) -> None:
+        self._hold_key = None
+        self._hold_start = 0.0
+
+    def _in_cooldown(self, key: str, duration: float, now: float) -> bool:
+        if key not in self._cooldowns:
+            return False
+        return (now - self._cooldowns[key]) < duration
+
+    def _mark_cooldown(self, key: str, now: float) -> None:
+        self._cooldowns[key] = now
+
+    def _check_hold(self, key: str, required_seconds: float, cooldown: float, now: float) -> Tuple[bool, float]:
+        """Track how long `key` has been continuously held; returns (triggered, progress)."""
+        if self._in_cooldown(key, cooldown, now):
+            return False, 0.0
+        if self._hold_key != key:
+            self._hold_key = key
+            self._hold_start = now
+            return False, 0.0
+        elapsed = now - self._hold_start
+        progress = min(elapsed / max(required_seconds, 1e-3), 1.0)
+        if elapsed >= required_seconds:
+            self._mark_cooldown(key, now)
+            self._reset_hold()
+            return True, 1.0
+        return False, progress
+
+    def _detect_swipe(self, now: float) -> Optional[str]:
+        """Detect fast horizontal or vertical palm swipes from recent history."""
+        if len(self._palm_history) < 5 or self._in_cooldown("swipe", self.config.swipe_cooldown_seconds, now):
+            return None
+
+        # Compare oldest point within last 0.28s to newest point
+        t_new, x_new, y_new = self._palm_history[-1]
+        ref = None
+        for t_old, x_old, y_old in self._palm_history:
+            if (t_new - t_old) <= 0.28:
+                ref = (t_old, x_old, y_old)
+                break
+        if ref is None:
+            return None
+
+        _, x_old, y_old = ref
+        dx = x_new - x_old
+        dy = y_new - y_old
+
+        if abs(dx) >= self.config.swipe_min_dx and abs(dy) <= self.config.swipe_max_off_axis:
+            self._mark_cooldown("swipe", now)
+            self._palm_history.clear()
+            return "SWIPE_RIGHT" if dx > 0 else "SWIPE_LEFT"
+
+        if dy >= self.config.swipe_min_dy and abs(dx) <= self.config.swipe_max_off_axis:
+            self._mark_cooldown("swipe", now)
+            self._palm_history.clear()
+            return "SWIPE_DOWN"
+
+        return None
+
+    def _detect_two_hand_merge(
+        self, hands: List[HandData], mode: InteractionMode, ts: float
+    ) -> Optional[GestureResult]:
+        """Detect bringing two open palms together to merge two selected folders."""
+        if not self.config.enable_merge_gesture or len(hands) < 2:
+            self._two_hand_history.clear()
+            return None
+
+        left = next((h for h in hands if h.handedness == "Left"), None)
+        right = next((h for h in hands if h.handedness == "Right"), None)
+        if left is None or right is None:
+            self._two_hand_history.clear()
+            return None
+
+        if left.total_fingers_up < 4 or right.total_fingers_up < 4:
+            self._two_hand_history.clear()
+            return None
+
+        dist = math.hypot(
+            left.palm_center[0] - right.palm_center[0],
+            left.palm_center[1] - right.palm_center[1],
+        )
+        self._two_hand_history.append((ts, dist))
+
+        if self._in_cooldown("merge_folders", self.config.merge_cooldown_seconds, ts):
+            return None
+
+        was_separated = any(
+            d >= self.config.merge_start_distance
+            for t_old, d in self._two_hand_history
+            if (ts - t_old) <= self.config.merge_window_seconds
+        )
+        if was_separated and dist <= self.config.merge_trigger_distance:
+            self._mark_cooldown("merge_folders", ts)
+            self._two_hand_history.clear()
+            self._palm_history.clear()
+            self.drag_drop.cancel()
+            if self.on_merge_folders is not None:
+                msg = self.on_merge_folders()
+            else:
+                msg = self.file_manager.merge_selected_or_picked(move_items=self.config.merge_move_files)
+            self._emit(msg)
+            return GestureResult(
+                mode=mode,
+                gesture_name="MERGE_FOLDERS",
+                action_triggered=msg,
+                hold_progress=1.0,
+            )
+
+        if dist < self.config.merge_start_distance:
+            span = max(self.config.merge_start_distance - self.config.merge_trigger_distance, 1e-4)
+            prog = max(0.0, min((self.config.merge_start_distance - dist) / span, 0.99))
+            return GestureResult(mode=mode, gesture_name="MERGE_APPROACH", hold_progress=prog)
+
+        return None
+
+    def _resolve_two_hand_mode(self, hands: List[HandData]) -> InteractionMode:
+        """If two hands are visible, allow Left hand to temporarily pick control mode."""
+        if len(hands) < 2:
+            return self.mode
+        left_hand = next((h for h in hands if h.handedness == "Left"), None)
+        if left_hand is None:
+            return self.mode
+        f = left_hand.fingers_up
+        if f == (1, 1, 0, 0, 0):
+            return InteractionMode.VOLUME
+        if f == (0, 1, 1, 1, 0):
+            return InteractionMode.BRIGHTNESS
+        if f == (0, 1, 1, 0, 0):
+            return InteractionMode.MEDIA
+        if f == (0, 1, 0, 0, 1):
+            return InteractionMode.APPS
+        return self.mode
+
+    def process_hands(self, hands: List[HandData], now: Optional[float] = None) -> GestureResult:
+        """Process detected hands for the current frame and dispatch desktop actions."""
+        ts = time.monotonic() if now is None else now
+        if not hands:
+            self.drag_drop.cancel()
+            self._palm_history.clear()
+            self._two_hand_history.clear()
+            self._prev_scroll_y = None
+            self._reset_hold()
+            return GestureResult(mode=self.mode, gesture_name="NO_HAND")
+
+        active_mode = self._resolve_two_hand_mode(hands)
+        merge_res = self._detect_two_hand_merge(hands, active_mode, ts)
+        if merge_res is not None:
+            return merge_res
+
+        primary = next((h for h in hands if h.handedness == "Right"), hands[0])
+        self._palm_history.append((ts, primary.palm_center[0], primary.palm_center[1]))
+
+        if active_mode == InteractionMode.VOLUME:
+            return self._handle_volume_mode(primary, active_mode)
+        if active_mode == InteractionMode.BRIGHTNESS:
+            return self._handle_brightness_mode(primary, active_mode)
+        if active_mode == InteractionMode.MEDIA:
+            return self._handle_media_mode(primary, active_mode, ts)
+        if active_mode == InteractionMode.APPS:
+            return self._handle_apps_mode(primary, active_mode, ts)
+        if active_mode == InteractionMode.KEYBOARD or self.keyboard_visible:
+            return self._handle_keyboard_mode(primary, active_mode, ts)
+
+        return self._handle_mouse_mode(primary, active_mode, ts)
+
+    def _handle_volume_mode(self, hand: HandData, mode: InteractionMode) -> GestureResult:
+        vol = self.volume.set_from_pinch_ratio(hand.thumb_index_ratio)
+        msg = f"Volume: {vol}%" if vol is not None else None
+        if msg:
+            self._emit(msg)
+        return GestureResult(mode=mode, gesture_name="VOLUME_CONTROL", action_triggered=msg)
+
+    def _handle_brightness_mode(self, hand: HandData, mode: InteractionMode) -> GestureResult:
+        level = self.brightness.set_from_hand_height(hand.palm_center[1])
+        msg = f"Brightness: {level}%" if level is not None else None
+        if msg:
+            self._emit(msg)
+        return GestureResult(mode=mode, gesture_name="BRIGHTNESS_CONTROL", action_triggered=msg)
+
+    def _handle_media_mode(self, hand: HandData, mode: InteractionMode, ts: float) -> GestureResult:
+        swipe = self._detect_swipe(ts)
+        if swipe == "SWIPE_RIGHT":
+            msg = self.launcher.next_track()
+            self._emit(msg)
+            return GestureResult(mode=mode, gesture_name="MEDIA_NEXT", action_triggered=msg)
+        if swipe == "SWIPE_LEFT":
+            msg = self.launcher.previous_track()
+            self._emit(msg)
+            return GestureResult(mode=mode, gesture_name="MEDIA_PREV", action_triggered=msg)
+
+        if hand.fingers_up == (1, 1, 1, 1, 1):
+            fired, prog = self._check_hold("media_play_pause", 0.55, self.config.gesture_cooldown_seconds, ts)
+            if fired:
+                msg = self.launcher.play_pause()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="MEDIA_PLAY_PAUSE", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_PLAY_PAUSE", hold_progress=prog)
+
+        if hand.fingers_up == (1, 1, 0, 0, 0):
+            vol = self.volume.set_from_pinch_ratio(hand.thumb_index_ratio)
+            msg = f"Volume: {vol}%" if vol is not None else None
+            return GestureResult(mode=mode, gesture_name="MEDIA_VOLUME", action_triggered=msg)
+
+        self._reset_hold()
+        return GestureResult(mode=mode, gesture_name="MEDIA_READY")
+
+    def _handle_apps_mode(self, hand: HandData, mode: InteractionMode, ts: float) -> GestureResult:
+        finger_to_app = {
+            (0, 1, 0, 0, 0): "chrome",
+            (0, 1, 1, 0, 0): "vscode",
+            (0, 1, 1, 1, 0): "explorer",
+            (0, 1, 1, 1, 1): "calculator",
+            (1, 1, 1, 1, 1): "notepad",
+        }
+        app_name = finger_to_app.get(hand.fingers_up)
+        if app_name is not None:
+            fired, prog = self._check_hold(f"app_{app_name}", 0.85, 1.8, ts)
+            if fired:
+                msg = self.launcher.open_app(app_name)
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name=f"LAUNCH_{app_name.upper()}", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name=f"HOLD_OPEN_{app_name.upper()}", hold_progress=prog)
+
+        self._reset_hold()
+        return GestureResult(mode=mode, gesture_name="APPS_SELECT_1_TO_5")
+
+    def _handle_keyboard_mode(self, hand: HandData, mode: InteractionMode, ts: float) -> GestureResult:
+        # Rock sign toggles virtual keyboard off
+        if hand.fingers_up == (0, 1, 0, 0, 1):
+            fired, prog = self._check_hold("toggle_kb", 0.75, 1.4, ts)
+            if fired and self.on_toggle_keyboard is not None:
+                visible = self.on_toggle_keyboard()
+                self.keyboard_visible = visible
+                if not visible and self.mode == InteractionMode.KEYBOARD:
+                    self.mode = InteractionMode.MOUSE
+                msg = "Virtual Keyboard Shown" if visible else "Virtual Keyboard Hidden"
+                self._emit(msg)
+                return GestureResult(mode=self.mode, gesture_name="TOGGLE_KEYBOARD", action_triggered=msg)
+            return GestureResult(mode=mode, gesture_name="HOLD_CLOSE_KB", hold_progress=prog)
+
+        ix, iy = hand.index_tip
+        cx, cy = self.mouse.move_to_normalized(ix, iy)
+        if self.on_keyboard_hover is not None:
+            self.on_keyboard_hover(cx, cy)
+
+        if not self._keyboard_pinch_active and hand.thumb_index_ratio <= self.config.pinch_start_ratio:
+            self._keyboard_pinch_active = True
+            key = self.on_keyboard_press(cx, cy) if self.on_keyboard_press else None
+            if key:
+                msg = f"Typed: {key}"
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="KEYBOARD_TYPE", action_triggered=msg, cursor_pos=(cx, cy))
+        elif self._keyboard_pinch_active and hand.thumb_index_ratio >= self.config.pinch_release_ratio:
+            self._keyboard_pinch_active = False
+
+        return GestureResult(mode=mode, gesture_name="KEYBOARD_CURSOR", cursor_pos=(cx, cy))
+
+    def _handle_mouse_mode(self, hand: HandData, mode: InteractionMode, ts: float) -> GestureResult:
+        f = hand.fingers_up
+
+        # 1. Cursor Movement & Click / Double Click / Drag & Drop:
+        # Active when Index is up (or during an active pinch/drag) and middle/ring/pinky are down.
+        if (f[1] == 1 and f[2] == 0 and f[3] == 0 and f[4] == 0) or self.drag_drop.is_dragging:
+            self._prev_scroll_y = None
+            self._reset_hold()
+            ix, iy = hand.index_tip
+            cx, cy = self.mouse.move_to_normalized(ix, iy)
+            event = self.drag_drop.update(hand.thumb_index_ratio, (cx, cy), now=ts)
+
+            action_msg: Optional[str] = None
+            g_name = "CURSOR"
+            if event == "left_click":
+                action_msg = "Left Click"
+                g_name = "LEFT_CLICK"
+            elif event == "double_click":
+                action_msg = "Double Click"
+                g_name = "DOUBLE_CLICK"
+            elif event == "drag_start":
+                action_msg = "Drag Started"
+                g_name = "DRAGGING"
+            elif event == "dragging":
+                g_name = "DRAGGING"
+            elif event == "drop":
+                action_msg = "Dropped Item"
+                g_name = "DROP"
+            if action_msg:
+                self._emit(action_msg)
+            return GestureResult(
+                mode=mode,
+                gesture_name=g_name,
+                action_triggered=action_msg,
+                dragging=self.drag_drop.is_dragging,
+                cursor_pos=(cx, cy),
+            )
+
+        self.drag_drop.cancel()
+
+        # 2. Two Fingers Up (Index + Middle): Undo/Redo Swipe, Scroll, Right Click, or Screenshot (Victory)
+        if f == (0, 1, 1, 0, 0):
+            swipe = self._detect_swipe(ts)
+            if swipe == "SWIPE_LEFT":
+                self._reset_hold()
+                self._prev_scroll_y = None
+                msg = self.file_manager.undo()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="UNDO_SWIPE", action_triggered=msg)
+            if swipe == "SWIPE_RIGHT":
+                self._reset_hold()
+                self._prev_scroll_y = None
+                msg = self.file_manager.redo()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="REDO_SWIPE", action_triggered=msg)
+
+            mid_y = (hand.index_tip[1] + hand.middle_tip[1]) / 2.0
+            if self._prev_scroll_y is not None:
+                dy = mid_y - self._prev_scroll_y
+                if abs(dy) > 0.014:
+                    self._reset_hold()
+                    # Hand moves up (dy < 0) -> scroll up (positive wheel)
+                    delta = int(-dy * 15 * self.config.scroll_sensitivity)
+                    self.mouse.scroll(delta)
+                    self._prev_scroll_y = mid_y
+                    direction = "SCROLL_UP" if delta > 0 else "SCROLL_DOWN"
+                    return GestureResult(mode=mode, gesture_name=direction)
+            self._prev_scroll_y = mid_y
+
+            # Index + Middle closed together -> Right Click
+            if hand.index_middle_ratio < 0.28:
+                fired, prog = self._check_hold("right_click", 0.30, self.config.gesture_cooldown_seconds, ts)
+                if fired:
+                    self.mouse.right_click()
+                    msg = "Right Click"
+                    self._emit(msg)
+                    return GestureResult(mode=mode, gesture_name="RIGHT_CLICK", action_triggered=msg, hold_progress=1.0)
+                return GestureResult(mode=mode, gesture_name="HOLD_RIGHT_CLICK", hold_progress=prog)
+
+            # Index + Middle spread (Victory sign) held -> Screenshot
+            if hand.index_middle_ratio >= 0.35:
+                fired, prog = self._check_hold("screenshot", self.config.screenshot_hold_seconds, 1.8, ts)
+                if fired:
+                    path = self.screenshot.capture()
+                    msg = f"Screenshot saved: {path.name}"
+                    self._emit(msg)
+                    return GestureResult(mode=mode, gesture_name="SCREENSHOT", action_triggered=msg, hold_progress=1.0)
+                return GestureResult(mode=mode, gesture_name="HOLD_SCREENSHOT", hold_progress=prog)
+
+            return GestureResult(mode=mode, gesture_name="TWO_FINGERS")
+
+        self._prev_scroll_y = None
+
+        # 3. Three Fingers Up -> Copy (Ctrl+C)
+        if f == (0, 1, 1, 1, 0):
+            fired, prog = self._check_hold("copy", self.config.action_hold_seconds, self.config.gesture_cooldown_seconds, ts)
+            if fired:
+                msg = self.file_manager.copy()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="COPY", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_COPY", hold_progress=prog)
+
+        # 4. Four Fingers Up -> Paste (Ctrl+V)
+        if f == (0, 1, 1, 1, 1):
+            fired, prog = self._check_hold("paste", self.config.action_hold_seconds, self.config.gesture_cooldown_seconds, ts)
+            if fired:
+                msg = self.file_manager.paste()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="PASTE", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_PASTE", hold_progress=prog)
+
+        # 5. Open Palm / Five Fingers: Swipe Left = Alt+Tab, Swipe Down = Minimize All, Hold = Minimize All
+        if f == (1, 1, 1, 1, 1):
+            swipe = self._detect_swipe(ts)
+            if swipe == "SWIPE_LEFT":
+                self._reset_hold()
+                msg = self.launcher.task_switch()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="TASK_SWITCH", action_triggered=msg)
+            if swipe == "SWIPE_DOWN":
+                self._reset_hold()
+                msg = self.launcher.minimize_all_windows()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="MINIMIZE_ALL", action_triggered=msg)
+
+            fired, prog = self._check_hold("minimize_all", 1.0, self.config.gesture_cooldown_seconds, ts)
+            if fired:
+                msg = self.launcher.minimize_all_windows()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="MINIMIZE_ALL", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="OPEN_PALM", hold_progress=prog)
+
+        # 6. Thumb + Pinky (Shaka or Thumb-Pinky pinch) -> Delete Selected File
+        if f == (1, 0, 0, 0, 1) or (hand.thumb_pinky_ratio <= self.config.pinky_pinch_ratio and f[1] == 0 and f[2] == 0):
+            fired, prog = self._check_hold("delete_file", 0.80, 1.5, ts)
+            if fired:
+                msg = self.file_manager.delete_selected()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="DELETE_FILE", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_DELETE", hold_progress=prog)
+
+        # 7. Rock Sign (Index + Pinky) -> Toggle Virtual Keyboard
+        if f == (0, 1, 0, 0, 1):
+            fired, prog = self._check_hold("toggle_kb", 0.75, 1.4, ts)
+            if fired and self.on_toggle_keyboard is not None:
+                visible = self.on_toggle_keyboard()
+                self.keyboard_visible = visible
+                msg = "Virtual Keyboard Shown" if visible else "Virtual Keyboard Hidden"
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="TOGGLE_KEYBOARD", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_KEYBOARD", hold_progress=prog)
+
+        # 8. Closed Fist -> Lock Screen (with 2.0s hold safety)
+        if f == (0, 0, 0, 0, 0) and self.config.enable_lock_gesture:
+            fired, prog = self._check_hold("lock_screen", self.config.lock_hold_seconds, 3.0, ts)
+            if fired:
+                msg = self.launcher.lock_screen()
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="LOCK_SCREEN", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_LOCK_SCREEN", hold_progress=prog)
+
+        self._reset_hold()
+        return GestureResult(mode=mode, gesture_name="IDLE")
