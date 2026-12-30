@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import cv2
 import mediapipe as mp
@@ -119,14 +119,16 @@ def compute_hand_data(
     thumb_away_from_index_mcp = distance_2d(thumb_tip, index_mcp) > hand_scale * 0.38
     thumb_up = 1 if ((thumb_out_dist or thumb_horiz) and thumb_away_from_index_mcp) else 0
 
-    # Four fingers: tip is farther from wrist than PIP, and tip y is above PIP y (for upright hand)
+    # Four fingers: tip is farther from wrist than PIP, and not pointing downward below wrist
     other_fingers: List[int] = []
     for tip_idx, pip_idx in zip(FINGER_TIPS[1:], FINGER_PIPS[1:]):
         tip = landmarks[tip_idx]
         pip = landmarks[pip_idx]
-        radial_extended = distance_2d(tip, wrist) > distance_2d(pip, wrist) * 1.10
-        vertical_extended = tip[1] < pip[1] - 0.012
-        other_fingers.append(1 if (radial_extended and vertical_extended) else 0)
+        radial_extended = distance_2d(tip, wrist) > distance_2d(pip, wrist) * 1.12
+        not_downward = tip[1] < pip[1] - 0.008 or (
+            distance_2d(tip, wrist) > distance_2d(pip, wrist) * 1.22 and tip[1] < wrist[1]
+        )
+        other_fingers.append(1 if (radial_extended and not_downward) else 0)
 
     fingers_up = (
         thumb_up,
@@ -194,8 +196,12 @@ class HandTracker:
         from pathlib import Path
         from mediapipe.tasks import python as mp_python
         from mediapipe.tasks.python import vision
+        from config import BUNDLE_DIR, BASE_DIR
 
-        resolved_model = Path(model_path) if model_path else (Path(__file__).resolve().parent / "models" / "hand_landmarker.task")
+        default_model = BUNDLE_DIR / "models" / "hand_landmarker.task"
+        if not default_model.exists():
+            default_model = BASE_DIR / "models" / "hand_landmarker.task"
+        resolved_model = Path(model_path) if model_path else default_model
         if not resolved_model.exists():
             resolved_model.parent.mkdir(parents=True, exist_ok=True)
             import requests
@@ -282,14 +288,33 @@ def draw_hud_overlay(
     fps: float = 0.0,
     show_landmarks: bool = True,
     dragging: bool = False,
+    effects: Optional[Any] = None,
+    gesture_name: str = "IDLE",
+    action_triggered: Optional[str] = None,
 ) -> np.ndarray:
-    """Render JARVIS-style sci-fi telemetry overlay onto the webcam frame."""
+    """Render JARVIS-style sci-fi telemetry and animations onto the webcam frame."""
     h, w = frame.shape[:2]
 
-    # Active cursor tracking boundary box
-    mx = int(w * frame_margin)
-    my = int(h * frame_margin)
-    cv2.rectangle(frame, (mx, my), (w - mx, h - my), (210, 175, 45), 1)
+    if effects is not None:
+        effects.notify_result(
+            gesture_name=gesture_name,
+            action_triggered=action_triggered,
+            hands=hands,
+            frame_shape=(h, w),
+        )
+        effects.render(
+            frame=frame,
+            hands=hands,
+            frame_margin=frame_margin,
+            mode_text=mode_text,
+            gesture_name=gesture_name,
+            hold_progress=hold_progress,
+            dragging=dragging,
+        )
+    else:
+        mx = int(w * frame_margin)
+        my = int(h * frame_margin)
+        cv2.rectangle(frame, (mx, my), (w - mx, h - my), (210, 175, 45), 1)
 
     if show_landmarks:
         for hand in hands:
@@ -325,18 +350,19 @@ def draw_hud_overlay(
                     cv2.LINE_AA,
                 )
 
-        # Two-hand merge approach visual bridge when both hands are open (>= 4 fingers)
-        if len(hands) >= 2 and hands[0].total_fingers_up >= 4 and hands[1].total_fingers_up >= 4:
+        # Two-hand merge approach visual bridge when both hands have >= 3 fingers up
+        if effects is None and len(hands) >= 2 and hands[0].total_fingers_up >= 3 and hands[1].total_fingers_up >= 3:
             p1 = (int(hands[0].palm_center[0] * w), int(hands[0].palm_center[1] * h))
             p2 = (int(hands[1].palm_center[0] * w), int(hands[1].palm_center[1] * h))
             cv2.line(frame, p1, p2, (0, 255, 220), 2, cv2.LINE_AA)
             mid = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2)
+            label = "CLAP TO MERGE" if hold_progress < 0.08 else f"MERGE {int(hold_progress * 100)}%"
             cv2.putText(
                 frame,
-                "MERGE",
-                (mid[0] - 28, mid[1] - 10),
+                label,
+                (mid[0] - 58, mid[1] - 10),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
+                0.52,
                 (0, 255, 220),
                 2,
                 cv2.LINE_AA,

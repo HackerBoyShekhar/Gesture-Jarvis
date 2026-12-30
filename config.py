@@ -4,22 +4,27 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
+
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+BASE_DIR = (Path.home() / "GestureJARVIS") if IS_FROZEN else Path(__file__).resolve().parent
+ASSETS_DIR = BASE_DIR / "assets"
+MODELS_DIR = BUNDLE_DIR / "models"
+SCREENSHOTS_DIR = ASSETS_DIR / "screenshots"
+SETTINGS_FILE = ASSETS_DIR / "settings.json"
+ENV_FILE = BASE_DIR / ".env"
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(ENV_FILE)
+    if ENV_FILE != Path(__file__).resolve().parent / ".env":
+        load_dotenv()
 except ImportError:
     pass
-
-
-BASE_DIR = Path(__file__).resolve().parent
-ASSETS_DIR = BASE_DIR / "assets"
-MODELS_DIR = BASE_DIR / "models"
-SCREENSHOTS_DIR = ASSETS_DIR / "screenshots"
-SETTINGS_FILE = ASSETS_DIR / "settings.json"
 
 
 @dataclass
@@ -72,18 +77,20 @@ class AppConfig:
     # Two-hand Merge Folders gesture
     enable_merge_gesture: bool = True
     merge_start_distance: float = 0.28
-    merge_trigger_distance: float = 0.16
-    merge_window_seconds: float = 0.90
+    merge_trigger_distance: float = 0.21
+    merge_window_seconds: float = 1.80
     merge_cooldown_seconds: float = 2.50
-    merge_move_files: bool = False
+    merge_move_files: bool = True
 
     # Voice & TTS
     voice_enabled: bool = True
     tts_enabled: bool = True
+    tts_engine: str = "auto"  # "auto" | "edge" | "winrt" | "pyttsx3"
+    tts_neural_voice: str = "en-IN-PrabhatNeural"
     wake_word: str = "jarvis"
     wake_window_seconds: float = 10.0
     voice_engine: str = "auto"  # "auto" | "google" | "whisper"
-    voice_language: str = "en-IN"
+    voice_language: str = "auto"  # "auto" (EN+HI) | "en-IN" | "hi-IN"
     whisper_model: str = "base"
 
     # AI Assistant
@@ -108,6 +115,36 @@ class AppConfig:
             "notepad": "notepad",
         }
     )
+
+    def save_env_keys(self, env_path: Path = ENV_FILE) -> None:
+        """Persist API keys and Ollama settings into gitignored .env and current process env."""
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        existing: Dict[str, str] = {}
+        if env_path.exists():
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                line_s = line.strip()
+                if not line_s or line_s.startswith("#") or "=" not in line_s:
+                    continue
+                k, v = line_s.split("=", 1)
+                existing[k.strip()] = v.strip()
+
+        updates = {
+            "OPENAI_API_KEY": self.openai_api_key.strip(),
+            "OPENAI_MODEL": self.openai_model.strip(),
+            "GEMINI_API_KEY": self.gemini_api_key.strip(),
+            "GEMINI_MODEL": self.gemini_model.strip(),
+            "OLLAMA_BASE_URL": self.ollama_base_url.strip(),
+            "OLLAMA_MODEL": self.ollama_model.strip(),
+        }
+        for k, v in updates.items():
+            existing[k] = v
+            if v:
+                os.environ[k] = v
+            elif k in ("OPENAI_API_KEY", "GEMINI_API_KEY"):
+                os.environ.pop(k, None)
+
+        lines = [f"{k}={v}" for k, v in existing.items()]
+        env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def ensure_directories(self) -> None:
         """Ensure required asset, model, and screenshot directories exist."""

@@ -39,6 +39,7 @@ class DragDropController:
         self._pinch_start_time: float = 0.0
         self._pinch_start_pos: Tuple[int, int] = (0, 0)
         self._last_tap_time: float = 0.0
+        self._last_tap_pos: Tuple[int, int] = (0, 0)
 
     @property
     def is_dragging(self) -> bool:
@@ -65,12 +66,21 @@ class DragDropController:
             # Released quickly -> Click or Double Click
             if thumb_index_ratio >= self.pinch_release_ratio:
                 self.state = DragState.IDLE
-                self.mouse.left_click()
-                if (ts - self._last_tap_time) <= self.double_click_window_seconds:
-                    # Two rapid left clicks within OS double-click window trigger a native double click
+                is_double = (ts - self._last_tap_time) <= self.double_click_window_seconds
+                if is_double:
+                    # Snap slightly drifted hand back to Tap 1's pixel so Windows always opens the file/folder
+                    tap_dist = math.hypot(
+                        cursor_pos[0] - self._last_tap_pos[0],
+                        cursor_pos[1] - self._last_tap_pos[1],
+                    )
+                    if tap_dist <= 55.0:
+                        self.mouse.set_cursor_pos(*self._last_tap_pos)
+                    self.mouse.left_click()
                     self._last_tap_time = 0.0
                     return "double_click"
+                self.mouse.left_click()
                 self._last_tap_time = ts
+                self._last_tap_pos = cursor_pos
                 return "left_click"
 
             # Held long enough or moved significantly -> Start Drag & Drop

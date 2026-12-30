@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import queue
 import threading
 import time
@@ -16,9 +17,10 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from ai import AIAssistant
-from config import AppConfig
+from config import BUNDLE_DIR, AppConfig
 from gestures import GestureEngine, GestureResult, InteractionMode
 from hand_tracking import HandTracker, draw_hud_overlay
+from hud_effects import HudEffectsEngine
 from virtual_keyboard import VirtualKeyboardWindow
 from voice import VoiceAssistant
 
@@ -78,6 +80,8 @@ class GestureJarvisApp:
         self.root.minsize(1040, 680)
         self.root.configure(bg=BG_DARK)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._apply_window_icon()
+        self._tray_icon = None
 
         self._ui_queue: queue.Queue[tuple] = queue.Queue()
         self._camera_running = False
@@ -86,6 +90,8 @@ class GestureJarvisApp:
         self._stop_event = threading.Event()
         self._camera_thread: Optional[threading.Thread] = None
         self._photo_ref: Optional[ImageTk.PhotoImage] = None
+        self._hud_effects = HudEffectsEngine()
+        self._reactor_angle: float = 0.0
 
         self.ai = AIAssistant(config)
         self.engine = GestureEngine(
@@ -108,6 +114,9 @@ class GestureJarvisApp:
             on_log=self.log_message,
             on_toggle_keyboard=self._set_keyboard_from_thread,
             on_pick_pdf=self._pick_pdf_sync,
+            on_wake_ui=self._wake_ui_from_thread,
+            on_sleep_ui=self._sleep_ui_from_thread,
+            on_close_app=self._close_app_from_thread,
         )
 
         # Tk variables
@@ -117,13 +126,16 @@ class GestureJarvisApp:
         self.var_mirror = tk.BooleanVar(value=config.mirror_camera)
         self.var_landmarks = tk.BooleanVar(value=config.show_hud_landmarks)
         self.var_gesture_active = tk.BooleanVar(value=True)
+        self.var_voice_lang = tk.StringVar(value=config.voice_language)
         self.var_status = tk.StringVar(value="IDLE // Ready")
         self.var_mode = tk.StringVar(value=InteractionMode.MOUSE.value)
 
         self._build_ui()
         self._poll_ui_queue()
+        self._animate_reactor()
 
         self.log_message(f"JARVIS initialized (AI backend: {self.ai.active_provider().upper()}).")
+        self._init_tray_icon()
         self.voice.start_listening()
         if self.config.tts_enabled and not self.config.dry_run:
             self.voice.tts.speak("Hello! Jarvis is online and ready.")
@@ -141,13 +153,15 @@ class GestureJarvisApp:
             padx=16,
         ).pack(side=tk.LEFT, pady=12)
 
+        self._make_btn(header, "Settings", self.open_settings_dialog).pack(side=tk.RIGHT, padx=(0, 12), pady=10)
+
         tk.Label(
             header,
             textvariable=self.var_status,
             bg=BG_PANEL,
             fg=TEXT_MAIN,
             font=("Consolas", 10),
-            padx=16,
+            padx=12,
         ).pack(side=tk.RIGHT, pady=12)
 
         # Main split container
@@ -221,7 +235,7 @@ class GestureJarvisApp:
             ("Play / Pause", lambda: self._run_quick("play pause")),
             ("Merge Folders", lambda: self._run_quick("merge folders")),
             ("Test Voice", lambda: self.voice.execute_command("hello", speak_response=True)),
-            ("Mute", lambda: self._run_quick("mute")),
+            ("Open Shots", self.open_screenshots_folder),
         ]
         for idx, (label, fn) in enumerate(quick_items):
             b = self._make_btn(act_grid, label, fn)
@@ -230,6 +244,16 @@ class GestureJarvisApp:
 
         # JARVIS AI & Voice Console Card
         ai_card = self._make_card(right_col, "JARVIS VOICE & AI ASSISTANT", expand=True)
+
+        # Animated Arc Reactor + Live Audio Equalizer strip
+        self.reactor_canvas = tk.Canvas(
+            ai_card,
+            height=74,
+            bg="#091321",
+            highlightthickness=1,
+            highlightbackground="#173859",
+        )
+        self.reactor_canvas.pack(fill=tk.X, padx=8, pady=(0, 6))
 
         input_row = tk.Frame(ai_card, bg=BG_CARD)
         input_row.pack(fill=tk.X, padx=8, pady=(0, 6))
@@ -247,6 +271,24 @@ class GestureJarvisApp:
 
         self._make_btn(input_row, "Send", self.submit_text_command, accent=True).pack(side=tk.LEFT, padx=(0, 4))
         self._make_btn(input_row, "PDF", self.summarize_pdf_dialog).pack(side=tk.LEFT)
+
+        lang_row = tk.Frame(ai_card, bg=BG_CARD)
+        lang_row.pack(fill=tk.X, padx=8, pady=(0, 4))
+        tk.Label(lang_row, text="Voice Lang:", bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        for lbl, val in (("Auto (EN+HI)", "auto"), ("English", "en-IN"), ("Hindi", "hi-IN")):
+            tk.Radiobutton(
+                lang_row,
+                text=lbl,
+                value=val,
+                variable=self.var_voice_lang,
+                command=self._sync_voice_lang,
+                bg=BG_CARD,
+                fg=TEXT_MAIN,
+                selectcolor="#091321",
+                activebackground=BG_CARD,
+                activeforeground=ACCENT,
+                font=("Segoe UI", 8),
+            ).pack(side=tk.LEFT, padx=4)
 
         self.log_box = scrolledtext.ScrolledText(
             ai_card,
@@ -415,9 +457,21 @@ class GestureJarvisApp:
         out: dict = {"pair": None}
 
         def _do() -> None:
-            src = filedialog.askdirectory(title="Select SOURCE folder to merge from")
+            desktop = str(Path.home() / "Desktop")
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(150, lambda: self.root.attributes("-topmost", False))
+            src = filedialog.askdirectory(
+                parent=self.root,
+                initialdir=desktop,
+                title="Step 1/2: Select SOURCE folder (will merge INTO Destination)",
+            )
             if src:
-                dst = filedialog.askdirectory(title="Select DESTINATION folder to merge into")
+                dst = filedialog.askdirectory(
+                    parent=self.root,
+                    initialdir=str(Path(src).parent),
+                    title="Step 2/2: Select DESTINATION folder (final single merged folder)",
+                )
                 if dst:
                     out["pair"] = (Path(src), Path(dst))
             ev.set()
@@ -426,16 +480,34 @@ class GestureJarvisApp:
         ev.wait(timeout=60.0)
         return out["pair"]
 
+    def open_screenshots_folder(self) -> None:
+        shots = Path(self.config.screenshots_dir)
+        shots.mkdir(parents=True, exist_ok=True)
+        try:
+            import os
+
+            os.startfile(str(shots))  # type: ignore[attr-defined]
+        except Exception as exc:
+            self.log_message(f"Screenshots folder: {shots} ({exc})")
+
     def _merge_folders_from_thread(self) -> str:
         if not self._merging_lock.acquire(blocking=False):
             return "Merge already in progress"
-        try:
-            return self.engine.file_manager.merge_selected_or_picked(
-                move_items=self.config.merge_move_files,
-                picker_callback=self._pick_merge_folders_sync,
-            )
-        finally:
-            self._merging_lock.release()
+
+        def _worker() -> None:
+            try:
+                msg = self.engine.file_manager.merge_selected_or_picked(
+                    move_items=self.config.merge_move_files,
+                    picker_callback=self._pick_merge_folders_sync,
+                )
+                self.log_message(f"JARVIS: {msg}")
+                if self.config.tts_enabled and not self.config.dry_run:
+                    self.voice.tts.speak(msg)
+            finally:
+                self._merging_lock.release()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return "Merging folders..."
 
     def _run_quick(self, command: str) -> None:
         threading.Thread(
@@ -487,6 +559,134 @@ class GestureJarvisApp:
         txt.pack(fill=tk.BOTH, expand=True)
         txt.insert(tk.END, GESTURE_GUIDE)
         txt.configure(state=tk.DISABLED)
+
+    def _apply_window_icon(self) -> None:
+        ico = BUNDLE_DIR / "assets" / "jarvis_icon.ico"
+        png = BUNDLE_DIR / "assets" / "jarvis_icon.png"
+        try:
+            if ico.exists():
+                self.root.iconbitmap(str(ico))
+            elif png.exists():
+                img = ImageTk.PhotoImage(Image.open(png))
+                self.root.iconphoto(True, img)
+                self._icon_ref = img
+        except Exception:
+            pass
+
+    def _init_tray_icon(self) -> None:
+        if self.config.dry_run:
+            return
+        try:
+            import pystray  # type: ignore
+
+            png = BUNDLE_DIR / "assets" / "jarvis_icon.png"
+            img = Image.open(png) if png.exists() else Image.new("RGB", (64, 64), (0, 229, 255))
+            menu = pystray.Menu(
+                pystray.MenuItem("Show JARVIS", lambda _i, _it: self._wake_ui_from_thread()),
+                pystray.MenuItem("Toggle Camera", lambda _i, _it: self.root.after(0, self.toggle_camera)),
+                pystray.MenuItem("Sleep JARVIS", lambda _i, _it: self.root.after(0, lambda: self.voice.handle_spoken_phrase("so jao"))),
+                pystray.MenuItem("Exit", lambda _i, _it: self.root.after(0, self.on_close)),
+            )
+            self._tray_icon = pystray.Icon("GestureJARVIS", img, "GestureJARVIS", menu)
+            threading.Thread(target=self._tray_icon.run, daemon=True).start()
+        except Exception:
+            self._tray_icon = None
+
+    def open_settings_dialog(self) -> None:
+        """Open in-app Settings modal for AI API keys, TTS voice, camera, and merge behavior."""
+        win = tk.Toplevel(self.root)
+        win.title("JARVIS Settings")
+        win.configure(bg=BG_DARK)
+        win.geometry("500x520")
+        win.transient(self.root)
+        win.grab_set()
+
+        form = tk.Frame(win, bg=BG_PANEL, padx=16, pady=14)
+        form.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+
+        fields: dict[str, tk.Variable] = {
+            "ai_provider": tk.StringVar(value=self.config.ai_provider),
+            "gemini_api_key": tk.StringVar(value=self.config.gemini_api_key),
+            "gemini_model": tk.StringVar(value=self.config.gemini_model),
+            "openai_api_key": tk.StringVar(value=self.config.openai_api_key),
+            "openai_model": tk.StringVar(value=self.config.openai_model),
+            "ollama_base_url": tk.StringVar(value=self.config.ollama_base_url),
+            "ollama_model": tk.StringVar(value=self.config.ollama_model),
+            "tts_engine": tk.StringVar(value=self.config.tts_engine),
+            "tts_neural_voice": tk.StringVar(value=self.config.tts_neural_voice),
+            "camera_index": tk.StringVar(value=str(self.config.camera_index)),
+            "wake_word": tk.StringVar(value=self.config.wake_word),
+            "merge_move_files": tk.BooleanVar(value=self.config.merge_move_files),
+        }
+
+        specs = [
+            ("AI Provider (auto/gemini/openai/ollama/offline)", "ai_provider", False),
+            ("Gemini API Key", "gemini_api_key", True),
+            ("Gemini Model", "gemini_model", False),
+            ("OpenAI API Key", "openai_api_key", True),
+            ("OpenAI Model", "openai_model", False),
+            ("Ollama URL", "ollama_base_url", False),
+            ("Ollama Model", "ollama_model", False),
+            ("TTS Engine (auto/edge/winrt/pyttsx3)", "tts_engine", False),
+            ("Neural Voice (e.g. en-IN-PrabhatNeural)", "tts_neural_voice", False),
+            ("Camera Index (0, 1, 2)", "camera_index", False),
+            ("Wake Word", "wake_word", False),
+        ]
+        for row_idx, (label, key, masked) in enumerate(specs):
+            tk.Label(form, text=label, bg=BG_PANEL, fg=TEXT_MAIN, font=("Segoe UI", 9), anchor="w").grid(
+                row=row_idx, column=0, sticky="w", pady=4, padx=(0, 8)
+            )
+            tk.Entry(
+                form,
+                textvariable=fields[key],
+                show="*" if masked else "",
+                bg="#091321",
+                fg=TEXT_MAIN,
+                insertbackground=ACCENT,
+                relief=tk.FLAT,
+                width=28,
+            ).grid(row=row_idx, column=1, sticky="ew", pady=4)
+        form.columnconfigure(1, weight=1)
+
+        tk.Checkbutton(
+            form,
+            text="Merge Folders moves items into 1 single folder",
+            variable=fields["merge_move_files"],
+            bg=BG_PANEL,
+            fg=TEXT_MAIN,
+            selectcolor="#091321",
+            activebackground=BG_PANEL,
+            font=("Segoe UI", 9),
+        ).grid(row=len(specs), column=0, columnspan=2, sticky="w", pady=8)
+
+        def _save_and_close() -> None:
+            self.config.ai_provider = str(fields["ai_provider"].get()).strip() or "auto"
+            self.config.gemini_api_key = str(fields["gemini_api_key"].get()).strip()
+            self.config.gemini_model = str(fields["gemini_model"].get()).strip() or "gemini-2.0-flash"
+            self.config.openai_api_key = str(fields["openai_api_key"].get()).strip()
+            self.config.openai_model = str(fields["openai_model"].get()).strip() or "gpt-4o-mini"
+            self.config.ollama_base_url = str(fields["ollama_base_url"].get()).strip() or "http://localhost:11434"
+            self.config.ollama_model = str(fields["ollama_model"].get()).strip() or "llama3.2"
+            self.config.tts_engine = str(fields["tts_engine"].get()).strip() or "auto"
+            self.config.tts_neural_voice = str(fields["tts_neural_voice"].get()).strip() or "en-IN-PrabhatNeural"
+            try:
+                self.config.camera_index = max(0, int(str(fields["camera_index"].get()).strip()))
+            except ValueError:
+                pass
+            self.config.wake_word = str(fields["wake_word"].get()).strip() or "jarvis"
+            self.config.merge_move_files = bool(fields["merge_move_files"].get())
+
+            self.voice.tts.engine_pref = self.config.tts_engine
+            self.voice.tts.neural_voice = self.config.tts_neural_voice
+            self.config.save()
+            self.config.save_env_keys()
+            self.log_message(f"Settings saved! Active AI backend: {self.ai.active_provider().upper()}.")
+            win.destroy()
+
+        btn_row = tk.Frame(form, bg=BG_PANEL)
+        btn_row.grid(row=len(specs) + 1, column=0, columnspan=2, pady=(10, 0), sticky="e")
+        self._make_btn(btn_row, "Cancel", win.destroy).pack(side=tk.LEFT, padx=6)
+        self._make_btn(btn_row, "Save Settings", _save_and_close, accent=True).pack(side=tk.LEFT)
 
     def log_message(self, message: str) -> None:
         self._ui_queue.put(("log", message))
@@ -587,6 +787,9 @@ class GestureJarvisApp:
                     fps=fps,
                     show_landmarks=self.config.show_hud_landmarks,
                     dragging=res.dragging,
+                    effects=self._hud_effects,
+                    gesture_name=res.gesture_name,
+                    action_triggered=res.action_triggered,
                 )
                 self._ui_queue.put(("frame", frame, res))
         except Exception as exc:
@@ -641,10 +844,122 @@ class GestureJarvisApp:
 
         self.root.after(20, self._poll_ui_queue)
 
+    def _sync_voice_lang(self) -> None:
+        self.config.voice_language = self.var_voice_lang.get()
+        self.log_message(f"Voice recognition language set to: {self.config.voice_language}")
+
+    def _wake_ui_from_thread(self) -> None:
+        def _do() -> None:
+            try:
+                self.root.deiconify()
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                self.root.after(150, lambda: self.root.attributes("-topmost", False))
+            except Exception:
+                pass
+
+        self.root.after(0, _do)
+
+    def _sleep_ui_from_thread(self) -> None:
+        def _do() -> None:
+            try:
+                if self._tray_icon is not None:
+                    self.root.withdraw()
+                else:
+                    self.root.iconify()
+            except Exception:
+                pass
+
+        self.root.after(0, _do)
+
+    def _close_app_from_thread(self) -> None:
+        self.root.after(1400, self.on_close)
+
+    def _animate_reactor(self) -> None:
+        """Animate the JARVIS Arc Reactor core & voice/mic equalizer at ~30 FPS."""
+        if not hasattr(self, "reactor_canvas") or not self.reactor_canvas.winfo_exists():
+            return
+
+        c = self.reactor_canvas
+        w = max(c.winfo_width(), 380)
+        h = 74
+        cx, cy = 54, h // 2
+        now = time.monotonic()
+
+        speaking = self.voice.tts.is_speaking
+        sleeping = self.voice.is_sleeping
+        awake = self.voice.is_awake
+        mic_lvl = self.voice.audio_level
+
+        if speaking:
+            speed = 9.0
+            state_txt = "SPEAKING..."
+            core_col = "#00ffaa"
+            ring_col = "#00e5ff"
+            energy = 0.55 + 0.45 * abs(math.sin(now * 14.0))
+        elif sleeping:
+            speed = 0.6
+            state_txt = "SLEEPING (UTH JAO)"
+            core_col = "#4a6fa5"
+            ring_col = "#1a334d"
+            energy = 0.08
+        elif awake:
+            speed = 6.5
+            state_txt = "AWAKE // LISTENING"
+            core_col = "#ffd54f"
+            ring_col = "#00e5ff"
+            energy = max(0.35, mic_lvl)
+        elif self._camera_running:
+            speed = 3.2
+            state_txt = "GESTURE + VOICE ACTIVE"
+            core_col = "#00e5ff"
+            ring_col = "#00b8d4"
+            energy = max(0.18, mic_lvl)
+        else:
+            speed = 1.6
+            state_txt = "STANDBY"
+            core_col = "#00b8d4"
+            ring_col = "#1f5a82"
+            energy = max(0.12, mic_lvl)
+
+        self._reactor_angle = (self._reactor_angle + speed) % 360.0
+        a1 = self._reactor_angle
+        a2 = (-self._reactor_angle * 1.6) % 360.0
+
+        c.delete("all")
+        # Outer rotating segmented ring
+        for off in (0, 120, 240):
+            c.create_arc(cx - 28, cy - 28, cx + 28, cy + 28, start=a1 + off, extent=80, style=tk.ARC, outline=ring_col, width=3)
+        # Inner counter-rotating ring
+        for off in (0, 180):
+            c.create_arc(cx - 19, cy - 19, cx + 19, cy + 19, start=a2 + off, extent=115, style=tk.ARC, outline=core_col, width=2)
+        # Pulsing core
+        r_core = 8 + int(4 * energy)
+        c.create_oval(cx - r_core, cy - r_core, cx + r_core, cy + r_core, fill=core_col, outline="#ffffff", width=1)
+
+        # Animated voice/audio equalizer bars
+        bar_x0 = 104
+        n_bars = 22
+        bar_w = 5
+        gap = 4
+        for i in range(n_bars):
+            wave = 0.5 + 0.5 * math.sin(now * (12.0 if speaking else 5.5) + i * 0.55)
+            amp = max(4, int((4 + 24 * energy) * wave))
+            bx = bar_x0 + i * (bar_w + gap)
+            c.create_rectangle(bx, cy - amp, bx + bar_w, cy + amp, fill=core_col if i % 2 == 0 else ring_col, outline="")
+
+        c.create_text(w - 14, cy, text=state_txt, anchor="e", fill=core_col, font=("Consolas", 9, "bold"))
+        self.root.after(33, self._animate_reactor)
+
     def on_close(self) -> None:
         self.stop_camera()
         self.voice.shutdown()
         self.keyboard.hide()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
         self.config.save()
         self.root.destroy()
 

@@ -12,7 +12,7 @@ from typing import Callable, Deque, Dict, List, Optional, Tuple
 from app_launcher import AppLauncher
 from brightness import BrightnessController
 from config import AppConfig
-from drag_drop import DragDropController
+from drag_drop import DragDropController, DragState
 from file_manager import FileManager
 from hand_tracking import HandData
 from mouse_control import MouseController
@@ -102,7 +102,9 @@ class GestureEngine:
 
         # Temporal buffers
         self._palm_history: Deque[Tuple[float, float, float]] = deque(maxlen=12)
-        self._two_hand_history: Deque[Tuple[float, float]] = deque(maxlen=20)
+        self._two_hand_history: Deque[Tuple[float, float]] = deque(maxlen=30)
+        self._merge_miss_frames: int = 0
+        self._merge_close_since: Optional[float] = None
         self._prev_scroll_y: Optional[float] = None
         self._hold_key: Optional[str] = None
         self._hold_start: float = 0.0
@@ -182,31 +184,39 @@ class GestureEngine:
 
         return None
 
+    def _fire_merge(self, mode: InteractionMode, ts: float) -> GestureResult:
+        """Execute folder merge callback or FileManager merge and return MERGE_FOLDERS result."""
+        self._mark_cooldown("merge_folders", ts)
+        self._two_hand_history.clear()
+        self._merge_close_since = None
+        self._merge_miss_frames = 0
+        self._palm_history.clear()
+        self.drag_drop.cancel()
+        self._emit("Two-Hand Merge Triggered!")
+        if self.on_merge_folders is not None:
+            msg = self.on_merge_folders()
+        else:
+            msg = self.file_manager.merge_selected_or_picked(move_items=self.config.merge_move_files)
+        self._emit(msg)
+        return GestureResult(
+            mode=mode,
+            gesture_name="MERGE_FOLDERS",
+            action_triggered=msg,
+            hold_progress=1.0,
+        )
+
     def _detect_two_hand_merge(
         self, hands: List[HandData], mode: InteractionMode, ts: float
     ) -> Optional[GestureResult]:
-        """Detect bringing two open palms together to merge two selected folders."""
-        if not self.config.enable_merge_gesture or len(hands) < 2:
+        """Detect bringing two open palms together (clap, hold close, or clap-occlusion) to merge folders."""
+        if not self.config.enable_merge_gesture:
             self._two_hand_history.clear()
+            self._merge_close_since = None
             return None
-
-        left = next((h for h in hands if h.handedness == "Left"), None)
-        right = next((h for h in hands if h.handedness == "Right"), None)
-        if left is None or right is None:
-            self._two_hand_history.clear()
-            return None
-
-        if left.total_fingers_up < 4 or right.total_fingers_up < 4:
-            self._two_hand_history.clear()
-            return None
-
-        dist = math.hypot(
-            left.palm_center[0] - right.palm_center[0],
-            left.palm_center[1] - right.palm_center[1],
-        )
-        self._two_hand_history.append((ts, dist))
 
         if self._in_cooldown("merge_folders", self.config.merge_cooldown_seconds, ts):
+            self._two_hand_history.clear()
+            self._merge_close_since = None
             return None
 
         was_separated = any(
@@ -214,25 +224,54 @@ class GestureEngine:
             for t_old, d in self._two_hand_history
             if (ts - t_old) <= self.config.merge_window_seconds
         )
-        if was_separated and dist <= self.config.merge_trigger_distance:
-            self._mark_cooldown("merge_folders", ts)
-            self._two_hand_history.clear()
-            self._palm_history.clear()
-            self.drag_drop.cancel()
-            if self.on_merge_folders is not None:
-                msg = self.on_merge_folders()
-            else:
-                msg = self.file_manager.merge_selected_or_picked(move_items=self.config.merge_move_files)
-            self._emit(msg)
-            return GestureResult(
-                mode=mode,
-                gesture_name="MERGE_FOLDERS",
-                action_triggered=msg,
-                hold_progress=1.0,
-            )
+        last_close = (
+            self._two_hand_history
+            and (ts - self._two_hand_history[-1][0]) <= 0.35
+            and self._two_hand_history[-1][1] <= 0.27
+        )
+
+        # If both palms just touched/occluded into 1 hand right after approaching from apart -> trigger!
+        if len(hands) < 2:
+            if was_separated and last_close and hands[0].total_fingers_up >= 3:
+                return self._fire_merge(mode, ts)
+            self._merge_miss_frames += 1
+            if self._merge_miss_frames > 4:
+                self._two_hand_history.clear()
+                self._merge_close_since = None
+            return None
+
+        h1, h2 = hands[0], hands[1]
+        min_fingers = 3 if (was_separated or self._merge_close_since is not None) else 4
+        if h1.total_fingers_up < min_fingers or h2.total_fingers_up < min_fingers:
+            self._merge_miss_frames += 1
+            if self._merge_miss_frames > 4:
+                self._two_hand_history.clear()
+                self._merge_close_since = None
+            return None
+
+        self._merge_miss_frames = 0
+        dist = math.hypot(
+            h1.palm_center[0] - h2.palm_center[0],
+            h1.palm_center[1] - h2.palm_center[1],
+        )
+        self._two_hand_history.append((ts, dist))
+
+        avg_scale = (h1.hand_scale + h2.hand_scale) / 2.0
+        trigger_dist = max(self.config.merge_trigger_distance, avg_scale * 1.25)
+
+        if dist <= 0.28:
+            if self._merge_close_since is None:
+                self._merge_close_since = ts
+        else:
+            self._merge_close_since = None
+
+        held_close = self._merge_close_since is not None and (ts - self._merge_close_since) >= 0.45
+
+        if (was_separated and dist <= trigger_dist) or held_close:
+            return self._fire_merge(mode, ts)
 
         if dist < self.config.merge_start_distance:
-            span = max(self.config.merge_start_distance - self.config.merge_trigger_distance, 1e-4)
+            span = max(self.config.merge_start_distance - trigger_dist, 1e-4)
             prog = max(0.0, min((self.config.merge_start_distance - dist) / span, 0.99))
             return GestureResult(mode=mode, gesture_name="MERGE_APPROACH", hold_progress=prog)
 
@@ -384,8 +423,12 @@ class GestureEngine:
         f = hand.fingers_up
 
         # 1. Cursor Movement & Click / Double Click / Drag & Drop:
-        # Active when Index is up (or during an active pinch/drag) and middle/ring/pinky are down.
-        if (f[1] == 1 and f[2] == 0 and f[3] == 0 and f[4] == 0) or self.drag_drop.is_dragging:
+        # Active when Index is up, or while pinched/pending/dragging with middle/ring/pinky down.
+        pinch_or_active = (
+            self.drag_drop.state != DragState.IDLE
+            or hand.thumb_index_ratio <= self.config.pinch_start_ratio
+        )
+        if (f[2] == 0 and f[3] == 0 and f[4] == 0 and (f[1] == 1 or pinch_or_active)) or self.drag_drop.is_dragging:
             self._prev_scroll_y = None
             self._reset_hold()
             ix, iy = hand.index_tip
@@ -464,7 +507,7 @@ class GestureEngine:
                 fired, prog = self._check_hold("screenshot", self.config.screenshot_hold_seconds, 1.8, ts)
                 if fired:
                     path = self.screenshot.capture()
-                    msg = f"Screenshot saved: {path.name}"
+                    msg = f"Screenshot saved: {path}"
                     self._emit(msg)
                     return GestureResult(mode=mode, gesture_name="SCREENSHOT", action_triggered=msg, hold_progress=1.0)
                 return GestureResult(mode=mode, gesture_name="HOLD_SCREENSHOT", hold_progress=prog)

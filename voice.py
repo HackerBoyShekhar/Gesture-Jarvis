@@ -24,11 +24,16 @@ class TTSEngine:
         self,
         enabled: bool = True,
         dry_run: bool = False,
+        engine_pref: str = "auto",
+        neural_voice: str = "en-IN-PrabhatNeural",
         on_log: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.enabled = enabled
         self.dry_run = dry_run
+        self.engine_pref = engine_pref
+        self.neural_voice = neural_voice
         self.on_log = on_log
+        self.is_speaking: bool = False
         self._queue: queue.Queue[Optional[str]] = queue.Queue()
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._worker, daemon=True)
@@ -42,6 +47,46 @@ class TTSEngine:
         if not self.enabled or self.dry_run or not text.strip():
             return
         self._queue.put(text.strip())
+
+    def _speak_edge_tts(self, text: str) -> bool:
+        """Speak using Microsoft Edge Neural voices if edge-tts + pygame are installed."""
+        import asyncio
+        import tempfile
+
+        mp3_path = ""
+        try:
+            import edge_tts  # type: ignore
+            import pygame  # type: ignore
+
+            # Pick Hindi neural voice if Devanagari characters are present
+            has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in text)
+            voice_name = "hi-IN-MadhurNeural" if has_devanagari else (self.neural_voice or "en-IN-PrabhatNeural")
+
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+                mp3_path = tmp.name
+
+            async def _gen() -> None:
+                comm = edge_tts.Communicate(text[:600], voice=voice_name)
+                await comm.save(mp3_path)
+
+            asyncio.run(_gen())
+            target = Path(mp3_path)
+            if not target.exists() or target.stat().st_size < 200:
+                return False
+
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            pygame.mixer.music.load(mp3_path)
+            pygame.mixer.music.play()
+            while pygame.mixer.music.get_busy() and not self._stop_event.is_set():
+                time.sleep(0.05)
+            pygame.mixer.music.unload()
+            return True
+        except Exception:
+            return False
+        finally:
+            if mp3_path:
+                Path(mp3_path).unlink(missing_ok=True)
 
     def _speak_winrt_wav(self, text: str) -> bool:
         """Synthesize speech with Windows WinRT SpeechSynthesizer (Microsoft David/Mark) and play WAV."""
@@ -112,10 +157,22 @@ class TTSEngine:
             if text is None:
                 break
 
-            if sys.platform.startswith("win"):
+            if self.engine_pref in ("auto", "edge"):
+                self.is_speaking = True
+                try:
+                    if self._speak_edge_tts(text):
+                        continue
+                finally:
+                    self.is_speaking = False
+
+            if sys.platform.startswith("win") and self.engine_pref in ("auto", "winrt", "edge"):
                 # WinRT OneCore works reliably on Windows 10/11 even when legacy SAPI/pyttsx3 fails
-                if self._speak_winrt_wav(text):
-                    continue
+                self.is_speaking = True
+                try:
+                    if self._speak_winrt_wav(text):
+                        continue
+                finally:
+                    self.is_speaking = False
                 # Fallback to System.Speech
                 safe = text.replace("'", "''")[:500]
                 ps_cmd = (
@@ -123,6 +180,7 @@ class TTSEngine:
                     "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
                     f"$s.Speak('{safe}')"
                 )
+                self.is_speaking = True
                 try:
                     res = subprocess.run(
                         ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
@@ -135,6 +193,8 @@ class TTSEngine:
                         continue
                 except Exception:
                     pass
+                finally:
+                    self.is_speaking = False
 
             if engine is None:
                 try:
@@ -147,20 +207,96 @@ class TTSEngine:
                     engine = None
                     continue
 
+            self.is_speaking = True
             try:
                 engine.say(text)
                 engine.runAndWait()
             except Exception as exc:
                 self._log(f"TTS playback error: {exc}")
                 engine = None
+            finally:
+                self.is_speaking = False
 
     def stop(self) -> None:
         self._stop_event.set()
         self._queue.put(None)
 
 
+_HINDI_REPLACEMENTS = (
+    ("जार्विस", "jarvis"),
+    ("जारविस", "jarvis"),
+    ("उठ जाओ", "uth jao"),
+    ("उठ जा", "uth jao"),
+    ("उठो", "uth jao"),
+    ("जाग जाओ", "uth jao"),
+    ("सो जाओ", "so jao"),
+    ("सो जा", "so jao"),
+    ("चुप हो जाओ", "so jao"),
+    ("बंद हो जाओ", "band ho jao"),
+    ("खोल दो", "open"),
+    ("खोलो", "open"),
+    ("खोलिए", "open"),
+    ("चलाओ", "play"),
+    ("बजाओ", "play"),
+    ("रोक दो", "pause"),
+    ("रोको", "pause"),
+    ("अगला गाना", "next song"),
+    ("पिछला गाना", "previous song"),
+    ("आवाज़", "volume"),
+    ("आवाज", "volume"),
+    ("वॉल्यूम", "volume"),
+    ("बढ़ाओ", "up"),
+    ("तेज करो", "up"),
+    ("ज़्यादा करो", "up"),
+    ("कम करो", "down"),
+    ("धीमा करो", "down"),
+    ("घटाओ", "down"),
+    ("रोशनी", "brightness"),
+    ("ब्राइटनेस", "brightness"),
+    ("स्क्रीनशॉट", "screenshot"),
+    ("कॉपी", "copy"),
+    ("पेस्ट", "paste"),
+    ("मिलाओ", "merge folders"),
+    ("मर्ज", "merge folders"),
+    ("कीबोर्ड", "keyboard"),
+    ("लॉक", "lock screen"),
+    ("कितने बजे", "what time"),
+    ("समय", "what time"),
+    ("टाइम", "what time"),
+    ("तारीख", "what is the date"),
+    ("बैटरी", "battery"),
+    ("कैसे हो", "kaise ho"),
+    ("क्या हाल है", "kaise ho"),
+    ("कौन हो", "who are you"),
+    ("तुम्हारा नाम", "who are you"),
+    ("शुक्रिया", "thank you"),
+    ("धन्यवाद", "thank you"),
+    ("चुटकुला", "joke"),
+    ("जोक", "joke"),
+    ("गूगल", "google"),
+    ("यूट्यूब", "youtube"),
+    ("क्रोम", "chrome"),
+    ("नोटपैड", "notepad"),
+    ("कैलकुलेटर", "calculator"),
+    ("फोल्डर", "folder"),
+    ("टाइप करो", "type"),
+    ("लिखो", "type"),
+    ("सर्च करो", "search"),
+    ("खोजो", "search"),
+    ("ढूंढो", "search"),
+)
+
+
+def normalize_bilingual(text: str) -> str:
+    """Normalize Devanagari Hindi words into unified English/Hinglish intent keywords."""
+    out = text.strip()
+    for src, dst in _HINDI_REPLACEMENTS:
+        out = out.replace(src, dst)
+    return re.sub(r"\s+", " ", out).strip()
+
+
 class VoiceAssistant:
-    """Wake-word ('Jarvis') voice + text command router integrated with GestureEngine & AI."""
+    """Bilingual (English + Hindi/Hinglish) Wake/Sleep voice & agentic command router."""
 
     def __init__(
         self,
@@ -170,6 +306,9 @@ class VoiceAssistant:
         on_log: Optional[Callable[[str], None]] = None,
         on_toggle_keyboard: Optional[Callable[[bool], None]] = None,
         on_pick_pdf: Optional[Callable[[], Optional[Path]]] = None,
+        on_wake_ui: Optional[Callable[[], None]] = None,
+        on_sleep_ui: Optional[Callable[[], None]] = None,
+        on_close_app: Optional[Callable[[], None]] = None,
     ) -> None:
         self.config = config
         self.engine = engine
@@ -177,12 +316,32 @@ class VoiceAssistant:
         self.on_log = on_log
         self.on_toggle_keyboard = on_toggle_keyboard
         self.on_pick_pdf = on_pick_pdf
+        self.on_wake_ui = on_wake_ui
+        self.on_sleep_ui = on_sleep_ui
+        self.on_close_app = on_close_app
 
-        self.tts = TTSEngine(enabled=config.tts_enabled, dry_run=config.dry_run, on_log=on_log)
+        self.tts = TTSEngine(
+            enabled=config.tts_enabled,
+            dry_run=config.dry_run,
+            engine_pref=getattr(config, "tts_engine", "auto"),
+            neural_voice=getattr(config, "tts_neural_voice", "en-IN-PrabhatNeural"),
+            on_log=on_log,
+        )
         self._awake_until: float = 0.0
+        self._always_awake: bool = False
+        self._sleeping: bool = False
+        self.audio_level: float = 0.0
         self._listening = False
         self._stop_event = threading.Event()
         self._listen_thread: Optional[threading.Thread] = None
+
+    @property
+    def is_awake(self) -> bool:
+        return not self._sleeping and (self._always_awake or time.monotonic() <= self._awake_until)
+
+    @property
+    def is_sleeping(self) -> bool:
+        return self._sleeping
 
     def _log(self, message: str) -> None:
         if self.on_log is not None:
@@ -224,13 +383,25 @@ class VoiceAssistant:
         except Exception:
             import sounddevice as sd  # type: ignore
 
+            import numpy as np
+
+            parent_voice = self
+
             class _SDStream:
                 def __init__(self, stream) -> None:
                     self._stream = stream
 
                 def read(self, frames: int) -> bytes:
                     data, _ = self._stream.read(frames)
-                    return bytes(data)
+                    raw = bytes(data)
+                    try:
+                        samples = np.frombuffer(raw, dtype=np.int16)
+                        if samples.size:
+                            peak = float(np.max(np.abs(samples))) / 8000.0
+                            parent_voice.audio_level = min(1.0, 0.65 * parent_voice.audio_level + 0.35 * peak)
+                    except Exception:
+                        pass
+                    return raw
 
             def _probe_rate(idx: int, preferred_rate: int) -> Optional[int]:
                 for sr_rate in (16000, preferred_rate, 48000, 44100):
@@ -373,70 +544,197 @@ class VoiceAssistant:
             except Exception:
                 pass
 
-        try:
-            lang = getattr(self.config, "voice_language", "en-IN") or "en-IN"
-            return recognizer.recognize_google(audio, language=lang).strip()
-        except Exception as exc:
-            err_name = type(exc).__name__
-            if err_name == "RequestError":
-                self._log(f"Speech API error: {exc}")
-            return ""
+        lang_pref = (getattr(self.config, "voice_language", "auto") or "auto").strip()
+        langs = ("en-IN", "hi-IN") if lang_pref.lower() == "auto" else (lang_pref,)
+        for lang in langs:
+            try:
+                text = recognizer.recognize_google(audio, language=lang).strip()
+                if text:
+                    return text
+            except Exception as exc:
+                err_name = type(exc).__name__
+                if err_name == "RequestError":
+                    self._log(f"Speech API error: {exc}")
+                    return ""
+                # UnknownValueError: fall through to next language in auto mode
+                continue
+        return ""
+
+    @staticmethod
+    def _is_wake_command(low: str) -> bool:
+        wake_phrases = (
+            "uth jao", "uth ja", "utho", "jaag jao", "jag jao",
+            "wake up", "start jarvis", "arise jarvis",
+        )
+        return any(p in low for p in wake_phrases)
+
+    @staticmethod
+    def _is_sleep_command(low: str) -> bool:
+        sleep_phrases = (
+            "so jao", "so ja", "go to sleep", "sleep jarvis",
+            "sleep mode", "go sleep",
+        )
+        return any(p in low for p in sleep_phrases)
+
+    @staticmethod
+    def _is_exit_command(low: str) -> bool:
+        exit_phrases = (
+            "band ho jao", "close jarvis", "exit jarvis",
+            "shut down jarvis", "shutdown jarvis", "jarvis band karo",
+        )
+        return any(p in low for p in exit_phrases)
 
     def handle_spoken_phrase(self, raw_text: str) -> Optional[str]:
-        """Require wake word unless recently awakened, then execute command."""
+        """Handle bilingual wake ('uth jao jarvis'), sleep ('so jao'), and command routing."""
         now = time.monotonic()
         wake = self.config.wake_word.lower().strip()
-        lower = raw_text.lower().strip()
-        wake_variants = (wake, "jarves", "jarvish", "jarwiz") if wake == "jarvis" else (wake,)
+        norm = normalize_bilingual(raw_text)
+        lower = norm.lower().strip()
+        wake_variants = (wake, "jarves", "jarvish", "jarwiz", "service") if wake == "jarvis" else (wake,)
 
-        matched_wake = next((w for w in wake_variants if w in lower), None)
+        # Explicit "Uth jao Jarvis" / "Wake up" -> persistent awake mode + restore UI
+        if self._is_wake_command(lower):
+            return self.execute_command(norm)
+
+        # Explicit "So jao" / "Go to sleep" -> sleep & minimize UI
+        if self._is_sleep_command(lower) and (not self._sleeping or any(w in lower for w in wake_variants)):
+            return self.execute_command(norm)
+
+        # Explicit "Band ho jao" / "Close Jarvis"
+        if self._is_exit_command(lower):
+            return self.execute_command(norm)
+
+        matched_wake = next((w for w in wake_variants if re.search(rf"\b{re.escape(w)}\b", lower)), None)
         if matched_wake is not None:
+            self._sleeping = False
             self._awake_until = now + self.config.wake_window_seconds
-            # Strip wake word prefix/mentions
             pattern = "|".join(re.escape(w) for w in wake_variants)
-            cleaned = re.sub(rf"\b(?:{pattern})\b[,:\s]*", "", raw_text, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(rf"\b(?:{pattern})\b[,:\s]*", "", norm, flags=re.IGNORECASE).strip()
             if not cleaned:
-                reply = "Yes, I am listening."
+                reply = "Yes, I am listening!"
                 self._log(f"JARVIS: {reply}")
                 self.tts.speak(reply)
                 return reply
             return self.execute_command(cleaned)
 
-        if now <= self._awake_until:
-            return self.execute_command(raw_text)
+        if not self._sleeping and (self._always_awake or now <= self._awake_until):
+            return self.execute_command(norm)
 
-        self._log("Tip: Say 'Jarvis' first (e.g., 'Hello Jarvis' or 'Jarvis open chrome').")
+        if self._sleeping:
+            self._log("Sleeping... Say 'Uth jao Jarvis' to wake me up.")
+        else:
+            self._log("Tip: Say 'Uth jao Jarvis' (for continuous chat) or 'Jarvis <command>'.")
+        return None
+
+    def _run_agent_tool(self, action: str, arg: str) -> Optional[str]:
+        """Execute a structured tool action requested by the AI agent planner."""
+        act = action.lower().strip()
+        if act == "open_app":
+            return self.engine.launcher.open_app(arg)
+        if act == "web_search":
+            return self.engine.launcher.search_google(arg)
+        if act == "youtube_play":
+            return self.engine.launcher.play_youtube(arg)
+        if act == "create_folder":
+            return self.engine.launcher.create_folder(arg)
+        if act == "set_volume":
+            nums = re.findall(r"\d+", arg)
+            return f"Volume set to {self.engine.volume.set_volume(int(nums[0]))} percent." if nums else None
+        if act == "set_brightness":
+            nums = re.findall(r"\d+", arg)
+            return f"Brightness set to {self.engine.brightness.set_brightness(int(nums[0]))} percent." if nums else None
+        if act == "screenshot":
+            return f"Screenshot saved to {self.engine.screenshot.capture().name}."
+        if act == "merge_folders":
+            if self.engine.on_merge_folders is not None:
+                return self.engine.on_merge_folders()
+            return self.engine.file_manager.merge_selected_or_picked(move_items=self.config.merge_move_files)
+        if act == "type_text":
+            self.engine.mouse.type_text(arg)
+            return f"Typed: {arg}"
+        if act == "system_status":
+            return self.engine.launcher.get_system_status()
+        if act == "lock_screen":
+            return self.engine.launcher.lock_screen()
+        if act == "minimize_all":
+            return self.engine.launcher.minimize_all_windows()
+        if act == "play_pause":
+            return self.engine.launcher.play_pause()
+        if act == "next_track":
+            return self.engine.launcher.next_track()
+        if act == "previous_track":
+            return self.engine.launcher.previous_track()
+        if act == "summarize_pdf":
+            pdf = self._resolve_pdf_from_command(arg)
+            return self.ai.summarize_pdf(pdf) if pdf else "Please select or copy a PDF file first."
         return None
 
     def execute_command(self, command: str, speak_response: bool = True) -> str:
-        """Route a command (from voice or GUI text input) to desktop tools or AI."""
-        cmd = command.strip()
+        """Route a bilingual command (English, Hindi, Hinglish) to tools or the AI agent."""
+        raw_cmd = command.strip()
+        cmd = normalize_bilingual(raw_cmd)
         low = cmd.lower()
         response: Optional[str] = None
 
-        # Quick local greetings & conversation (instant English/Hinglish reply without LLM latency)
-        if low in ("jarvis", "hey jarvis", "hi jarvis", "hello jarvis", "are you there", "sun rahe ho", "suno"):
+        # 1. Wake / Sleep / Shutdown controls
+        if self._is_wake_command(low):
+            self._sleeping = False
+            self._always_awake = True
+            self._awake_until = time.monotonic() + self.config.wake_window_seconds
+            if self.on_wake_ui is not None:
+                self.on_wake_ui()
+            response = "Main jaag gaya hoon! Bataiye kya madad karun?"
+        elif self._is_sleep_command(low):
+            self._sleeping = True
+            self._always_awake = False
+            self._awake_until = 0.0
+            response = "Theek hai, main sone ja raha hoon. Uth jao Jarvis bolkar wapas bula lena."
+            self._log(f"JARVIS: {response}")
+            if speak_response:
+                self.tts.speak(response)
+            if self.on_sleep_ui is not None:
+                self.on_sleep_ui()
+            return response
+        elif self._is_exit_command(low):
+            response = "Goodbye! Shutting down Jarvis."
+            self._log(f"JARVIS: {response}")
+            if speak_response:
+                self.tts.speak(response)
+            if self.on_close_app is not None:
+                self.on_close_app()
+            return response
+
+        # 2. Instant English / Hinglish conversation
+        elif low in ("jarvis", "hey jarvis", "hi jarvis", "hello jarvis", "are you there", "sun rahe ho", "suno"):
+            self._sleeping = False
             response = "Yes, I am listening! How can I help you?"
         elif low in ("hello", "hi", "hey", "namaste", "hello bhai", "hi bro"):
-            response = "Hello! Main Jarvis hoon. Aap mujhse Chrome kholne, screenshot lene, folder merge karne, ya koi bhi sawal puchh sakte hain."
+            response = "Hello! Main Jarvis hoon. Aap mujhse kuch bhi poochh sakte hain ya koi bhi kaam bol sakte hain."
         elif any(p in low for p in ("how are you", "kaise ho", "kya haal hai", "kya hal hai")):
-            response = "I am doing great and all systems are online! How are you?"
+            response = "Main bilkul badhiya hoon aur saare systems online hain! Aap kaise hain?"
         elif any(p in low for p in ("who are you", "what is your name", "kaun ho", "tumhara naam")):
-            response = "I am Jarvis, your AI gesture and voice controlled desktop assistant."
+            response = "Main Jarvis hoon, aapka AI gesture aur voice desktop assistant."
         elif any(p in low for p in ("thank you", "thanks", "shukriya", "dhanyawad")):
-            response = "You are welcome! Anything else I can do?"
+            response = "You are welcome! Aur koi madad chahiye?"
         elif low in ("bye", "goodbye", "alvida"):
-            response = "Goodbye! Say Jarvis whenever you need me."
+            response = "Goodbye! Jaroorat padne par Uth jao Jarvis bol dena."
         elif any(p in low for p in ("what time", "current time", "time kya hua", "kitne baje")):
-            response = f"The time is {time.strftime('%I:%M %p')}."
+            response = f"Abhi {time.strftime('%I:%M %p')} baj rahe hain."
         elif any(p in low for p in ("what is the date", "today date", "today's date", "date kya hai", "aaj kya date")):
-            response = f"Today is {time.strftime('%A, %d %B %Y')}."
-        elif "joke" in low or "chutkula" in low:
+            response = f"Aaj {time.strftime('%A, %d %B %Y')} hai."
+        elif "joke" in low:
             response = "Why do programmers prefer dark mode? Because light attracts bugs!"
         elif low in ("help", "what can you do", "kya kar sakte ho"):
-            response = "I can open apps, control volume and brightness, take screenshots, merge folders, summarize PDFs, and chat with you."
+            response = (
+                "Main apps khol sakta hoon, YouTube ya Google search kar sakta hoon, folders bana ya merge kar sakta hoon, "
+                "volume brightness control kar sakta hoon, PDF summarize kar sakta hoon, aur kisi bhi sawal ka jawab de sakta hoon."
+            )
 
-        # Mode switches
+        # 3. System Status (Battery / CPU / RAM)
+        elif any(k in low for k in ("battery", "cpu", "ram usage", "system status", "system health")):
+            response = self.engine.launcher.get_system_status()
+
+        # 4. Mode switches
         elif "mouse mode" in low:
             self.engine.set_mode(InteractionMode.MOUSE)
             response = "Switched to Mouse mode."
@@ -453,7 +751,7 @@ class VoiceAssistant:
             self.engine.set_mode(InteractionMode.APPS)
             response = "Switched to App Launcher mode."
 
-        # Virtual keyboard
+        # 5. Virtual keyboard
         elif "show keyboard" in low or "open keyboard" in low or "virtual keyboard" in low:
             if self.on_toggle_keyboard:
                 self.on_toggle_keyboard(True)
@@ -467,26 +765,54 @@ class VoiceAssistant:
             self.engine.set_mode(InteractionMode.MOUSE)
             response = "Virtual keyboard closed."
 
-        # Open apps
-        elif low.startswith("open ") or low.startswith("launch "):
-            target = re.sub(r"^(open|launch)\s+", "", low).strip()
-            response = self.engine.launcher.open_app(target)
+        # 6. Voice Dictation ("type ..." / "likho ...")
+        elif low.startswith("type "):
+            to_type = raw_cmd[5:].strip() if raw_cmd.lower().startswith("type ") else cmd[5:].strip()
+            self.engine.mouse.type_text(to_type)
+            response = f"Typed: {to_type}"
+        elif m := re.match(r"^(?:likho|type karo)\s+(.+)$", low):
+            to_type = m.group(1).strip()
+            self.engine.mouse.type_text(to_type)
+            response = f"Typed: {to_type}"
 
-        # Screenshot
+        # 7. Create Folder ("create folder X" / "naya folder X banao")
+        elif m := re.search(r"(?:create|make|new|naya)\s+folder\s+([a-zA-Z0-9 _\-]+?)(?:\s+banao)?$", low):
+            response = self.engine.launcher.create_folder(m.group(1).strip())
+
+        # 8. YouTube Play & Google Search in Hindi/Hinglish/English
+        elif "youtube" in low and any(k in low for k in ("play", "search", "pe", "par", "chalao")):
+            q = re.sub(r"\b(on|in|pe|par)?\s*youtube\b|\b(play|search|chalao|karo|song|video)\b", " ", low)
+            q = re.sub(r"\s+", " ", q).strip()
+            response = self.engine.launcher.play_youtube(q)
+        elif low.startswith("search ") or "google pe " in low or "google par " in low:
+            q = re.sub(r"^(search|google\s+(?:pe|par)?)\s*|\b(search|karo|for)\b", " ", low)
+            q = re.sub(r"\s+", " ", q).strip()
+            response = self.engine.launcher.search_google(q)
+
+        # 9. Open selected item OR named app/folder (both "open chrome" and "chrome open")
+        elif low in ("open this", "open selected", "open it", "open file", "open folder"):
+            self.engine.mouse.press_key("enter")
+            response = "Opened selected item."
+        elif low.startswith("open ") or low.startswith("launch "):
+            target = re.sub(r"^(open|launch)\s+", "", cmd, flags=re.IGNORECASE).strip()
+            target = re.sub(r"\s+(karo|kar do|please)$", "", target, flags=re.IGNORECASE).strip()
+            response = self.engine.launcher.open_app(target)
+        elif m := re.match(r"^([a-zA-Z0-9 _\.-]+?)\s+open(?:\s+karo|\s+kar do)?$", low):
+            response = self.engine.launcher.open_app(m.group(1).strip())
+
+        # 10. Screenshot, Clipboard, File Ops & Merge
         elif "screenshot" in low or "take a picture" in low:
             path = self.engine.screenshot.capture()
             response = f"Screenshot saved to {path.name}."
-
-        # Clipboard & file actions
-        elif low in ("copy", "copy that"):
+        elif low in ("copy", "copy that", "copy karo"):
             response = self.engine.file_manager.copy()
-        elif low in ("paste", "paste it"):
+        elif low in ("paste", "paste it", "paste karo"):
             response = self.engine.file_manager.paste()
-        elif low in ("undo", "undo that"):
+        elif low in ("undo", "undo that", "undo karo"):
             response = self.engine.file_manager.undo()
-        elif low in ("redo", "redo that"):
+        elif low in ("redo", "redo that", "redo karo"):
             response = self.engine.file_manager.redo()
-        elif "delete file" in low or low == "delete":
+        elif "delete file" in low or low in ("delete", "delete karo"):
             response = self.engine.file_manager.delete_selected()
         elif "merge folder" in low or "merge folders" in low:
             if self.engine.on_merge_folders is not None:
@@ -496,57 +822,55 @@ class VoiceAssistant:
                     move_items=self.config.merge_move_files
                 )
 
-        # System controls
+        # 11. System controls
         elif "lock screen" in low or "lock computer" in low or "lock pc" in low:
             response = self.engine.launcher.lock_screen()
-        elif "minimize all" in low or "show desktop" in low:
+        elif "minimize all" in low or "show desktop" in low or "sab minimize" in low:
             response = self.engine.launcher.minimize_all_windows()
         elif "switch window" in low or "task switch" in low or "alt tab" in low:
             response = self.engine.launcher.task_switch()
 
-        # Media controls
-        elif any(k in low for k in ("play music", "pause music", "play pause", "pause", "resume music")):
+        # 12. Media controls
+        elif any(k in low for k in ("play music", "pause music", "play pause", "pause", "resume music", "gaana chalao", "gana chalao")):
             response = self.engine.launcher.play_pause()
         elif "next song" in low or "next track" in low:
             response = self.engine.launcher.next_track()
         elif "previous song" in low or "previous track" in low:
             response = self.engine.launcher.previous_track()
 
-        # Volume
+        # 13. Volume & Brightness (English + Hinglish)
         elif "mute" in low:
             response = self.engine.volume.mute_toggle()
-        elif "volume up" in low or "increase volume" in low:
-            val = self.engine.volume.change_volume(10)
-            response = f"Volume set to {val} percent."
-        elif "volume down" in low or "decrease volume" in low:
-            val = self.engine.volume.change_volume(-10)
-            response = f"Volume set to {val} percent."
-        elif m := re.search(r"set volume(?:\s+to)?\s+(\d{1,3})", low):
+        elif m := re.search(r"(?:set\s+)?volume(?:\s+to)?\s+(\d{1,3})", low):
             val = self.engine.volume.set_volume(int(m.group(1)))
             response = f"Volume set to {val} percent."
-
-        # Brightness
-        elif "brightness up" in low or "increase brightness" in low:
-            val = self.engine.brightness.change_brightness(15)
-            response = f"Brightness set to {val} percent."
-        elif "brightness down" in low or "decrease brightness" in low:
-            val = self.engine.brightness.change_brightness(-15)
-            response = f"Brightness set to {val} percent."
-        elif m := re.search(r"set brightness(?:\s+to)?\s+(\d{1,3})", low):
+        elif "volume" in low and ("up" in low or "increase" in low):
+            val = self.engine.volume.change_volume(10)
+            response = f"Volume set to {val} percent."
+        elif "volume" in low and ("down" in low or "decrease" in low):
+            val = self.engine.volume.change_volume(-10)
+            response = f"Volume set to {val} percent."
+        elif m := re.search(r"(?:set\s+)?brightness(?:\s+to)?\s+(\d{1,3})", low):
             val = self.engine.brightness.set_brightness(int(m.group(1)))
             response = f"Brightness set to {val} percent."
+        elif "brightness" in low and ("up" in low or "increase" in low):
+            val = self.engine.brightness.change_brightness(15)
+            response = f"Brightness set to {val} percent."
+        elif "brightness" in low and ("down" in low or "decrease" in low):
+            val = self.engine.brightness.change_brightness(-15)
+            response = f"Brightness set to {val} percent."
 
-        # PDF Summarization
+        # 14. PDF Summarization
         elif "summarize" in low and "pdf" in low:
-            pdf_path = self._resolve_pdf_from_command(cmd)
+            pdf_path = self._resolve_pdf_from_command(raw_cmd)
             if pdf_path is None:
                 response = "Please select or copy a PDF file first, or specify its path."
             else:
                 response = self.ai.summarize_pdf(pdf_path)
 
-        # General AI query
+        # 15. General Agentic AI ("Chalta Firta AI": multi-turn LLM + tool calling + math + live web fallback)
         if response is None:
-            response = self.ai.ask(cmd)
+            response = self.ai.ask_agent(raw_cmd, self._run_agent_tool)
 
         self._log(f"JARVIS: {response}")
         if speak_response:

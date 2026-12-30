@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.parse
 import webbrowser
 from pathlib import Path
 from typing import Dict, Optional
@@ -47,6 +48,12 @@ class AppLauncher:
         "command prompt": "cmd",
         "paint": "mspaint",
         "settings": "ms-settings:",
+        "task manager": "taskmgr",
+        "control panel": "control",
+        "word": "winword",
+        "excel": "excel",
+        "powerpoint": "powerpnt",
+        "spotify": "spotify",
     }
 
     WEB_SHORTCUTS: Dict[str, str] = {
@@ -55,6 +62,12 @@ class AppLauncher:
         "gmail": "https://mail.google.com",
         "github": "https://github.com",
         "chatgpt": "https://chat.openai.com",
+        "whatsapp": "https://web.whatsapp.com",
+        "instagram": "https://www.instagram.com",
+        "linkedin": "https://www.linkedin.com",
+        "maps": "https://maps.google.com",
+        "spotify web": "https://open.spotify.com",
+        "netflix": "https://www.netflix.com",
     }
 
     def __init__(
@@ -83,14 +96,54 @@ class AppLauncher:
                 return candidate
         return cmd
 
+    FOLDER_SHORTCUTS: Dict[str, Path] = {
+        "desktop": Path.home() / "Desktop",
+        "downloads": Path.home() / "Downloads",
+        "documents": Path.home() / "Documents",
+        "pictures": Path.home() / "Pictures",
+        "music": Path.home() / "Music",
+        "videos": Path.home() / "Videos",
+        "screenshots": Path(__file__).resolve().parent / "assets" / "screenshots",
+    }
+
     def open_app(self, app_name: str) -> str:
-        """Open a desktop app or known web shortcut by friendly name."""
-        key = app_name.strip().lower()
+        """Open a desktop app, folder/file shortcut, path, or website by friendly name."""
+        raw = app_name.strip().strip('"')
+        key = raw.lower()
+        # 1. Known web shortcuts
         if key in self.WEB_SHORTCUTS:
             url = self.WEB_SHORTCUTS[key]
             if not self.dry_run:
                 webbrowser.open(url)
             return f"Opened {key.title()}"
+
+        # 2. Known user folders (Desktop, Downloads, Documents, Screenshots, etc.)
+        folder_target = self.FOLDER_SHORTCUTS.get(key)
+
+        # 3. Known app aliases take precedence over arbitrary file lookups
+        if folder_target is None and key not in self.APP_ALIASES and raw:
+            try:
+                p = Path(raw)
+                if p.exists():
+                    folder_target = p
+            except OSError:
+                pass
+            if folder_target is None:
+                for base in (Path.home() / "Desktop", Path.home() / "Downloads", Path.home() / "Documents"):
+                    try:
+                        cand = base / raw
+                        if cand.exists():
+                            folder_target = cand
+                            break
+                    except OSError:
+                        continue
+
+        if folder_target is not None:
+            if self.dry_run:
+                return f"[Dry-Run] Open {folder_target}"
+            if sys.platform.startswith("win"):
+                os.startfile(str(folder_target))  # type: ignore[attr-defined]
+            return f"Opened {folder_target.name}"
 
         canonical = self.APP_ALIASES.get(key, key)
         if canonical.startswith("ms-settings:"):
@@ -153,3 +206,65 @@ class AppLauncher:
         """Go to previous media track."""
         self.mouse.press_key("media_prev")
         return "Previous Track"
+
+    def search_google(self, query: str) -> str:
+        """Open Google search results for query in default browser."""
+        clean = query.strip()
+        if not clean:
+            return "Please tell me what to search for."
+        url = f"https://www.google.com/search?q={urllib.parse.quote_plus(clean)}"
+        if not self.dry_run:
+            webbrowser.open(url)
+        return f"Searching Google for {clean}."
+
+    def play_youtube(self, query: str) -> str:
+        """Search or play a video/song on YouTube in browser."""
+        clean = query.strip()
+        if not clean:
+            return self.open_app("youtube")
+        url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(clean)}"
+        if not self.dry_run:
+            try:
+                from duckduckgo_search import DDGS  # type: ignore
+
+                with DDGS() as ddgs:
+                    vids = list(ddgs.videos(f"youtube {clean}", max_results=2))
+                for v in vids:
+                    cand = v.get("content") or v.get("url") or ""
+                    if "youtube.com/watch" in cand or "youtu.be/" in cand:
+                        url = cand
+                        break
+            except Exception:
+                pass
+            webbrowser.open(url)
+        return f"Opening YouTube for {clean}."
+
+    def create_folder(self, folder_name: str, parent: str = "Desktop") -> str:
+        """Create a new folder on Desktop (or specified folder)."""
+        clean = "".join(c for c in folder_name.strip() if c not in '<>:"/\\|?*').strip()
+        if not clean:
+            return "Please specify a valid folder name."
+        base = self.FOLDER_SHORTCUTS.get(parent.lower(), Path.home() / "Desktop")
+        target = base / clean
+        if self.dry_run:
+            return f"[Dry-Run] Create folder {target}"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            return f"Created folder {clean} on {base.name}."
+        except Exception as exc:
+            return f"Could not create folder {clean}: {exc}"
+
+    def get_system_status(self) -> str:
+        """Return live CPU, RAM, and battery summary using psutil."""
+        try:
+            import psutil  # type: ignore
+
+            cpu = int(round(psutil.cpu_percent(interval=0.1)))
+            ram = int(round(psutil.virtual_memory().percent))
+            bat = psutil.sensors_battery()
+            if bat is not None:
+                plug = "charging" if bat.power_plugged else "on battery"
+                return f"CPU is at {cpu} percent, RAM at {ram} percent, and battery is {int(bat.percent)} percent ({plug})."
+            return f"CPU is at {cpu} percent and RAM usage is {ram} percent."
+        except Exception as exc:
+            return f"Could not read system status: {exc}"

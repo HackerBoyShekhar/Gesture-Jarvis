@@ -387,6 +387,185 @@ class TestFolderMerge(unittest.TestCase):
         finally:
             voice.shutdown()
 
+    def test_merge_move_to_single_folder_and_clap_occlusion(self) -> None:
+        from file_manager import FileManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Source"
+            dst = root / "Combined"
+            src.mkdir()
+            dst.mkdir()
+            (src / "a.txt").write_text("hello", encoding="utf-8")
+            FileManager.merge_folders(src, dst, move_items=True)
+            self.assertFalse(src.exists())
+            self.assertEqual((dst / "a.txt").read_text(encoding="utf-8"), "hello")
+
+        cfg = AppConfig(dry_run=True, tts_enabled=False, ai_provider="offline")
+        calls: List[str] = []
+        engine = GestureEngine(config=cfg, on_merge_folders=lambda: (calls.append("ok") or "Merged"))
+
+        # Approach then occlude to 1 hand at touch
+        engine.process_hands(
+            [make_hand((1, 1, 1, 1, 1), palm_xy=(0.25, 0.5)), make_hand((1, 1, 1, 1, 1), palm_xy=(0.75, 0.5))],
+            now=1.0,
+        )
+        engine.process_hands(
+            [make_hand((1, 1, 1, 1, 1), palm_xy=(0.38, 0.5)), make_hand((1, 1, 1, 1, 1), palm_xy=(0.62, 0.5))],
+            now=1.15,
+        )
+        res = engine.process_hands([make_hand((1, 1, 1, 1, 1), palm_xy=(0.50, 0.5))], now=1.25)
+        self.assertEqual(res.gesture_name, "MERGE_FOLDERS")
+        self.assertEqual(len(calls), 1)
+
+        # Hold close for >= 0.45s after cooldown
+        engine.process_hands(
+            [make_hand((1, 1, 1, 1, 1), palm_xy=(0.38, 0.5)), make_hand((1, 1, 1, 1, 1), palm_xy=(0.62, 0.5))],
+            now=5.0,
+        )
+        res_hold = engine.process_hands(
+            [make_hand((1, 1, 1, 1, 1), palm_xy=(0.38, 0.5)), make_hand((1, 1, 1, 1, 1), palm_xy=(0.62, 0.5))],
+            now=5.55,
+        )
+        self.assertEqual(res_hold.gesture_name, "MERGE_FOLDERS")
+        self.assertEqual(len(calls), 2)
+
+    def test_drag_drop_continues_when_index_bends_during_pinch(self) -> None:
+        cfg = AppConfig(dry_run=True, tts_enabled=False)
+        engine = GestureEngine(config=cfg)
+        # Frame 1: Index up pointing at file
+        r1 = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.3, 0.3), thumb_index_ratio=0.70)], now=1.0)
+        self.assertEqual(r1.gesture_name, "CURSOR")
+        # Frame 2..3: Index bends down to touch thumb (f[1] drops to 0) and holds > 0.42s
+        engine.process_hands([make_hand((0, 0, 0, 0, 0), palm_xy=(0.3, 0.3), thumb_index_ratio=0.22)], now=1.1)
+        r3 = engine.process_hands([make_hand((0, 0, 0, 0, 0), palm_xy=(0.5, 0.5), thumb_index_ratio=0.22)], now=1.6)
+        self.assertEqual(r3.gesture_name, "DRAGGING")
+        # Release pinch -> Drop
+        r4 = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.6, 0.6), thumb_index_ratio=0.55)], now=1.7)
+        self.assertEqual(r4.gesture_name, "DROP")
+
+
+class TestHudEffects(unittest.TestCase):
+    def test_hud_effects_renders_trail_ripples_flash_toast_and_gauge(self) -> None:
+        from hand_tracking import draw_hud_overlay
+        from hud_effects import HudEffectsEngine
+
+        fx = HudEffectsEngine()
+        frame = np.zeros((540, 960, 3), dtype=np.uint8)
+        h1 = make_hand((0, 1, 0, 0, 0), palm_xy=(0.35, 0.5))
+        h2 = make_hand((1, 1, 1, 1, 1), handedness="Left", palm_xy=(0.75, 0.5))
+
+        # Cursor trail + click ripple
+        draw_hud_overlay(frame, [h1], effects=fx, gesture_name="CURSOR")
+        draw_hud_overlay(frame, [h1], effects=fx, gesture_name="LEFT_CLICK", action_triggered="Left Click")
+        self.assertGreaterEqual(len(fx._trail), 1)
+        self.assertGreaterEqual(len(fx._ripples), 1)
+        self.assertIsNotNone(fx._toast)
+
+        # Screenshot shutter flash + Volume gauge + Merge beam
+        draw_hud_overlay(frame, [h1], effects=fx, gesture_name="SCREENSHOT", action_triggered="Screenshot saved: test.png")
+        draw_hud_overlay(frame, [h1], mode_text="VOLUME", effects=fx, gesture_name="VOLUME_CONTROL", action_triggered="Volume: 72%")
+        self.assertEqual(fx._level_percent, 72)
+        draw_hud_overlay(frame, [h1, h2], effects=fx, gesture_name="MERGE_APPROACH", hold_progress=0.6)
+        self.assertGreater(int(frame.sum()), 0)
+
+    def test_open_folder_shortcut_and_selected_item_voice(self) -> None:
+        cfg = AppConfig(dry_run=True, tts_enabled=False, ai_provider="offline")
+        engine = GestureEngine(cfg)
+        ai = AIAssistant(cfg)
+        voice = VoiceAssistant(cfg, engine, ai)
+        try:
+            r1 = voice.handle_spoken_phrase("Jarvis open downloads")
+            self.assertIn("Downloads", r1 or "")
+            r2 = voice.handle_spoken_phrase("Jarvis open this")
+            self.assertIn("Opened selected item", r2 or "")
+        finally:
+            voice.shutdown()
+
+
+class TestBilingualWakeSleepAndAgent(unittest.TestCase):
+    def test_uth_jao_and_so_jao_wake_sleep_exit(self) -> None:
+        cfg = AppConfig(dry_run=True, tts_enabled=False, ai_provider="offline")
+        events: List[str] = []
+        voice = VoiceAssistant(
+            cfg,
+            GestureEngine(cfg),
+            AIAssistant(cfg),
+            on_wake_ui=lambda: events.append("wake"),
+            on_sleep_ui=lambda: events.append("sleep"),
+            on_close_app=lambda: events.append("close"),
+        )
+        try:
+            # Hindi Devanagari wake up -> stays awake continuously
+            r_wake = voice.handle_spoken_phrase("उठ जाओ जार्विस")
+            self.assertIn("jaag gaya", (r_wake or "").lower())
+            self.assertTrue(voice.is_awake)
+            self.assertIn("wake", events)
+
+            # Continuous command without repeating 'Jarvis'
+            r_math = voice.handle_spoken_phrase("25 * 4")
+            self.assertIn("100", r_math or "")
+
+            # Sleep command -> minimizes and ignores non-wake commands
+            r_sleep = voice.handle_spoken_phrase("सो जाओ")
+            self.assertIn("sone", (r_sleep or "").lower())
+            self.assertTrue(voice.is_sleeping)
+            self.assertIn("sleep", events)
+            self.assertIsNone(voice.handle_spoken_phrase("open chrome"))
+
+            # Wake again via Romanized Hinglish
+            r_wake2 = voice.handle_spoken_phrase("uth jao jarvis")
+            self.assertFalse(voice.is_sleeping)
+            self.assertEqual(events.count("wake"), 2)
+
+            # Full exit command
+            r_exit = voice.handle_spoken_phrase("band ho jao")
+            self.assertIn("shutting down", (r_exit or "").lower())
+            self.assertIn("close", events)
+        finally:
+            voice.shutdown()
+
+    def test_hindi_intents_and_agent_tools(self) -> None:
+        from ai import try_eval_math
+
+        self.assertEqual(try_eval_math("250 plus 150"), "The answer is 400.")
+        cfg = AppConfig(dry_run=True, tts_enabled=False, ai_provider="offline")
+        ai = AIAssistant(cfg)
+        voice = VoiceAssistant(cfg, GestureEngine(cfg), ai)
+        try:
+            voice.handle_spoken_phrase("uth jao jarvis")
+            self.assertIn("Chrome", voice.handle_spoken_phrase("क्रोम खोलो") or "")
+            self.assertIn("percent", voice.handle_spoken_phrase("आवाज़ बढ़ाओ") or "")
+            self.assertIn("CPU", voice.handle_spoken_phrase("बैटरी कितनी है") or "")
+            self.assertIn("Searching Google", voice.handle_spoken_phrase("google pe python tutorial search karo") or "")
+            self.assertIn("YouTube", voice.handle_spoken_phrase("youtube pe arjit singh chalao") or "")
+            self.assertIn("Typed:", voice.handle_spoken_phrase("type Hello Bhai") or "")
+            self.assertIn("Create folder", voice.handle_spoken_phrase("naya folder TestProject banao") or "")
+
+            # Verify agentic tool-execution handler directly
+            self.assertIn("70", voice._run_agent_tool("set_volume", "70") or "")
+            self.assertIn("Searching Google", voice._run_agent_tool("web_search", "python") or "")
+        finally:
+            voice.shutdown()
+
+    def test_save_env_keys_round_trip(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            prev = os.environ.get("GEMINI_API_KEY")
+            try:
+                cfg = AppConfig(gemini_api_key="test-gem-key", openai_api_key="", ollama_model="llama3.2")
+                cfg.save_env_keys(env_file)
+                content = env_file.read_text(encoding="utf-8")
+                self.assertIn("GEMINI_API_KEY=test-gem-key", content)
+                self.assertIn("OLLAMA_MODEL=llama3.2", content)
+            finally:
+                if prev is None:
+                    os.environ.pop("GEMINI_API_KEY", None)
+                else:
+                    os.environ["GEMINI_API_KEY"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()

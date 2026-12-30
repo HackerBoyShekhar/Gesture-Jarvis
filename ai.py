@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ast
+import json
+import math
+import operator
 import re
 import zlib
 from collections import Counter
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, Dict, List, Optional
 
 import requests
 
@@ -14,9 +18,74 @@ from config import AppConfig
 
 
 SYSTEM_PROMPT = (
-    "You are JARVIS, a concise, helpful desktop AI assistant. "
-    "Give clear, direct answers suitable for speaking aloud via text-to-speech."
+    "You are JARVIS, a smart, friendly bilingual (English and Hinglish/Hindi) desktop AI assistant. "
+    "Understand English, Hindi, and Hinglish naturally. "
+    "Keep replies concise and natural for speaking aloud (use Romanized Hinglish or English so Windows TTS pronounces clearly)."
 )
+
+AGENT_SYSTEM_PROMPT = (
+    SYSTEM_PROMPT
+    + "\nIf the user wants you to perform a desktop action, reply ONLY with valid JSON: "
+    '{"action": "<tool>", "arg": "<argument>", "reply": "<short spoken confirmation>"}.\n'
+    "Available tools: open_app, web_search, youtube_play, create_folder, set_volume, "
+    "set_brightness, screenshot, merge_folders, type_text, system_status, lock_screen, "
+    "minimize_all, play_pause, next_track, previous_track, summarize_pdf.\n"
+    "If no tool is needed, just answer conversationally in plain text."
+)
+
+_SAFE_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+
+def try_eval_math(text: str) -> Optional[str]:
+    """Safely evaluate simple math expressions found in user queries without eval()."""
+    cleaned = text.lower()
+    for word, sym in (
+        ("plus", "+"), ("minus", "-"), ("times", "*"), ("multiplied by", "*"),
+        ("into", "*"), ("divide by", "/"), ("divided by", "/"), ("x", "*"),
+    ):
+        cleaned = re.sub(rf"\b{re.escape(word)}\b", f" {sym} ", cleaned)
+
+    # Extract math-like expression containing at least one operator and digits
+    m = re.search(r"([0-9\s\.\+\-\*/%\(\)]{3,})", cleaned)
+    if not m:
+        return None
+    expr = m.group(1).strip()
+    if not any(op in expr for op in ("+", "-", "*", "/", "%")):
+        return None
+    try:
+        node = ast.parse(expr, mode="eval").body
+    except SyntaxError:
+        return None
+
+    def _eval(n: ast.AST) -> float:
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return float(n.value)
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _SAFE_OPS:
+            return float(_SAFE_OPS[type(n.op)](_eval(n.operand)))
+        if isinstance(n, ast.BinOp) and type(n.op) in _SAFE_OPS:
+            right = _eval(n.right)
+            if isinstance(n.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
+                raise ZeroDivisionError
+            return float(_SAFE_OPS[type(n.op)](_eval(n.left), right))
+        raise ValueError("Unsupported expression")
+
+    try:
+        val = _eval(node)
+        if abs(val - round(val)) < 1e-9:
+            return f"The answer is {int(round(val))}."
+        return f"The answer is {val:.4g}."
+    except Exception:
+        return None
 
 
 def extract_pdf_text(pdf_path: str | Path, max_chars: int = 18000) -> str:
@@ -123,10 +192,17 @@ def extractive_summary(text: str, max_sentences: int = 4) -> str:
 
 
 class AIAssistant:
-    """Multi-provider LLM client (OpenAI, Gemini, Ollama) with offline fallback."""
+    """Multi-provider agentic LLM client (OpenAI, Gemini, Ollama) with memory, math & web fallback."""
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self.history: List[Dict[str, str]] = []
+
+    def _remember(self, user_text: str, assistant_text: str) -> None:
+        self.history.append({"role": "user", "content": user_text})
+        self.history.append({"role": "assistant", "content": assistant_text})
+        if len(self.history) > 16:
+            self.history = self.history[-16:]
 
     def active_provider(self) -> str:
         """Resolve which AI backend will handle requests."""
@@ -148,44 +224,99 @@ class AIAssistant:
         except Exception:
             return False
 
+    @staticmethod
+    def _web_answer(query: str) -> Optional[str]:
+        """Try DuckDuckGo instant/web search snippets for live factual answers."""
+        try:
+            from duckduckgo_search import DDGS  # type: ignore
+
+            with DDGS() as ddgs:
+                results = list(ddgs.text(query, max_results=2))
+            if not results:
+                return None
+            snippets = [r.get("body", "").strip() for r in results if r.get("body")]
+            if not snippets:
+                return None
+            combined = " ".join(snippets)
+            sentences = re.split(r"(?<=[.!?])\s+", combined)
+            answer = " ".join(sentences[:2]).strip()
+            return answer[:360] if answer else snippets[0][:280]
+        except Exception:
+            return None
+
     def ask(self, prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
-        """Send a prompt to the configured LLM provider with smart fallback."""
+        """Send a prompt to the configured LLM provider with math, Ollama, and web search fallback."""
+        math_ans = try_eval_math(prompt)
+        if math_ans is not None:
+            self._remember(prompt, math_ans)
+            return math_ans
+
         provider = self.active_provider()
         error_note: Optional[str] = None
+        reply: Optional[str] = None
         try:
             if provider == "openai" and self.config.openai_api_key:
-                return self._ask_openai(prompt, system_prompt)
-            if provider == "gemini" and self.config.gemini_api_key:
-                return self._ask_gemini(prompt, system_prompt)
-            if provider == "ollama":
-                return self._ask_ollama(prompt, system_prompt)
+                reply = self._ask_openai(prompt, system_prompt)
+            elif provider == "gemini" and self.config.gemini_api_key:
+                reply = self._ask_gemini(prompt, system_prompt)
+            elif provider == "ollama":
+                reply = self._ask_ollama(prompt, system_prompt)
         except Exception as exc:
             error_note = f"{provider} unavailable ({exc})"
-            # Try local Ollama automatically if cloud API fails (e.g. 429 quota exceeded)
             if provider in ("openai", "gemini") and self._is_ollama_available():
                 try:
-                    return self._ask_ollama(prompt, system_prompt)
+                    reply = self._ask_ollama(prompt, system_prompt)
                 except Exception:
                     pass
+
+        if reply:
+            self._remember(prompt, reply)
+            return reply
+
+        if provider != "offline" or self.config.ai_provider == "auto":
+            web_reply = self._web_answer(prompt)
+            if web_reply:
+                self._remember(prompt, web_reply)
+                return web_reply
 
         if error_note:
             if "429" in error_note:
                 return (
-                    "My OpenAI API quota or rate limit is reached (HTTP 429). "
-                    "You can still use all voice commands like 'open chrome', 'take a screenshot', "
-                    "'merge folders', 'volume up', or add a Gemini key / run Ollama locally for full AI chat."
+                    "OpenAI quota limit reached (429), aur internet search result bhi nahi mila. "
+                    "Aap Gemini key / Ollama add kar sakte hain, ya mujhse koi bhi desktop, folder, YouTube, ya system command karwa sakte hain."
                 )
-            return (
-                f"AI backend error: {error_note}. "
-                "Local commands like 'open chrome', 'time kya hua', 'screenshot', and 'merge folders' still work."
-            )
+            return f"AI backend error ({error_note}). Desktop aur voice commands active hain."
 
         return (
-            "Offline mode active. Configure OPENAI_API_KEY, GEMINI_API_KEY, "
-            "or run Ollama locally for full conversational AI. I can still execute all desktop gestures and summarize PDFs locally."
+            "Main offline mode mein hoon. Live AI chat ke liye Gemini/OpenAI key ya local Ollama chalayein, "
+            "ya mujhe desktop control, YouTube, Google search, math, aur PDF summary commands dein."
         )
 
+    def ask_agent(
+        self,
+        prompt: str,
+        tool_executor: Callable[[str, str], Optional[str]],
+    ) -> str:
+        """Ask the LLM with tool-execution capability so natural Hindi/English requests can trigger actions."""
+        raw = self.ask(prompt, system_prompt=AGENT_SYSTEM_PROMPT)
+        # Extract JSON action block if LLM returned a tool command
+        match = re.search(r"\{[^{}]*\"action\"\s*:\s*\"[^\"]+\"[^{}]*\}", raw, flags=re.DOTALL)
+        if match:
+            try:
+                data = json.loads(match.group(0))
+                action = str(data.get("action", "")).strip().lower()
+                arg = str(data.get("arg", "")).strip()
+                spoken = str(data.get("reply", "")).strip()
+                if action and action != "none":
+                    tool_result = tool_executor(action, arg)
+                    if tool_result:
+                        return spoken or tool_result
+            except Exception:
+                pass
+        return raw
+
     def _ask_openai(self, prompt: str, system_prompt: str) -> str:
+        messages = [{"role": "system", "content": system_prompt}, *self.history[-8:], {"role": "user", "content": prompt}]
         resp = requests.post(
             "https://api.openai.com/v1/chat/completions",
             headers={
@@ -194,10 +325,7 @@ class AIAssistant:
             },
             json={
                 "model": self.config.openai_model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
+                "messages": messages,
                 "temperature": 0.4,
                 "max_tokens": 450,
             },
@@ -212,11 +340,19 @@ class AIAssistant:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.config.gemini_model}:generateContent?key={self.config.gemini_api_key}"
         )
+        contents = [
+            {
+                "role": "model" if m["role"] == "assistant" else "user",
+                "parts": [{"text": m["content"]}],
+            }
+            for m in self.history[-8:]
+        ]
+        contents.append({"role": "user", "parts": [{"text": prompt}]})
         resp = requests.post(
             url,
             json={
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"parts": [{"text": prompt}]}],
+                "contents": contents,
                 "generationConfig": {"temperature": 0.4, "maxOutputTokens": 450},
             },
             timeout=25,
@@ -231,15 +367,13 @@ class AIAssistant:
 
     def _ask_ollama(self, prompt: str, system_prompt: str) -> str:
         url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
+        messages = [{"role": "system", "content": system_prompt}, *self.history[-8:], {"role": "user", "content": prompt}]
         resp = requests.post(
             url,
             json={
                 "model": self.config.ollama_model,
                 "stream": False,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
+                "messages": messages,
             },
             timeout=45,
         )
