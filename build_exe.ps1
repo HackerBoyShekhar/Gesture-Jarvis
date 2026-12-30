@@ -27,7 +27,11 @@ python -m PyInstaller `
     --add-data "assets\jarvis_icon.png;assets" `
     --collect-all mediapipe `
     --collect-all customtkinter `
+    --collect-submodules sklearn.neighbors `
     --hidden-import pystray._win32 `
+    --hidden-import sklearn.neighbors `
+    --hidden-import edge_tts `
+    --hidden-import sounddevice `
     main.py
 
 if ($LASTEXITCODE -eq 0) {

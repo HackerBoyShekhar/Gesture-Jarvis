@@ -28,13 +28,19 @@ Use this guide when presenting **GestureJARVIS** in hackathons, college vivas, o
 3. Show **Victory Sign (`✌️`)** for `0.9s` -> white shutter flash + saved PNG -> click **`Open Shots`** to show it saved.
 4. Show **Rock Sign (`🤘`)** -> non-focus-stealing **Virtual Keyboard** opens -> hover + pinch to type into Notepad.
 
-### Scene 3: Signature Two-Hand Folder Merge (40s)
+### Scene 3: Signature Two-Hand Folder Merge & Reversible Organizer (40s)
 1. Select `DemoA` and `DemoB` in File Explorer (or let the folder picker open).
 2. Hold **both open palms apart** (`CLAP TO MERGE` energy beam appears) -> **bring hands together**.
-3. Show how both folders safely combine into one destination folder with conflict-safe renaming.
+3. Show **Organize Desk** (categorizes loose files safely while logging to `assets/audit_journal.json`) followed by **Rollback Org** to restore everything cleanly in 1 click.
 
-### Scene 4: Sleep & Wrap-up (20s)
-1. Say: **`"So jao Jarvis"`** -> JARVIS replies and minimizes quietly while staying ready in the background.
+### Scene 4: Aerospace Showstoppers — Gesture Studio & 3D Spacecraft Twin (45s)
+1. Open **Gesture Studio** -> hold a custom pose for **30 frames** -> bind it to `"mission control"` -> click **Train & Save Model** (`<1s`).
+2. Trigger your custom pose -> JARVIS switches to `MISSION` mode and opens the **3D Spacecraft Digital Twin**.
+3. Rotate the wireframe CubeSat touchlessly with 1 hand, use **Two-Hand Pinch-to-Zoom** to zoom in/out on its solar arrays, show **Pinky Clutch** to lock the viewing angle, and hold **Open Palm (`0.5s`)** to reset attitude.
+
+### Scene 5: Safety Passphrase & Sleep (20s)
+1. Show how `Safety Passphrase` in Settings protects high-impact commands (`delete`, `lock screen`, `organize`).
+2. Say: **`"So jao Jarvis"`** -> JARVIS replies and minimizes quietly while staying ready in the background.
 
 ---
 
@@ -54,3 +60,9 @@ Use this guide when presenting **GestureJARVIS** in hackathons, college vivas, o
 
 - **Q: Why did you use Windows WinRT + WASAPI for audio?**  
   **A:** Legacy SAPI/pyttsx3 can fail on modern Windows 11 builds, and Bluetooth MME drivers can stall; `voice.py` prioritizes live WASAPI hardware mics via `sounddevice` and synthesizes speech via `edge-tts` or offline Windows WinRT `SpeechSynthesizer`.
+
+- **Q: How does Personal ML Gesture Studio generalize without retraining a deep neural network?**  
+  **A:** `custom_gestures.py` extracts a 68-dimensional wrist-relative, `hand_scale`-normalized 3D landmark + finger-state feature vector, trains an on-device distance-weighted `KNeighborsClassifier`, and enforces an open-set Euclidean centroid distance guard so everyday hand motion never triggers false positives.
+
+- **Q: How does the 3D Spacecraft Digital Twin render cleanly with zero external 3D engine?**  
+  **A:** `mission_hud.py` runs a pure-NumPy perspective rotation matrix (`Rx`/`Ry`/`Rz`) over a CubeSat wireframe geometry with solar wings and high-gain dish onto a live Tkinter Canvas, driven touchlessly by `InteractionMode.MISSION` and Two-Hand Pinch-to-Zoom (`Ctrl + Wheel` outside Mission mode).

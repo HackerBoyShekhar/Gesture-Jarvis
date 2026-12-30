@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
+from config import ASSETS_DIR
 from mouse_control import MouseController
 
 
@@ -295,4 +298,102 @@ class FileManager:
         verb = "Moved" if move_items else "Merged"
         extra = f" ({rep.conflicts_renamed} renamed)" if rep.conflicts_renamed else ""
         return f"{verb} {rep.files_merged} files, {rep.dirs_merged} folders: '{src.name}' -> '{dst.name}'{extra}"
+
+    @staticmethod
+    def organize_folder(
+        folder_path: str | Path,
+        journal_path: Optional[Path] = None,
+        dry_run: bool = False,
+    ) -> str:
+        """Safely categorize loose files in folder_path with a reversible audit journal."""
+        target = Path(folder_path).resolve()
+        if not target.is_dir():
+            return f"Folder not found: {folder_path}"
+
+        categories: Dict[str, tuple[str, ...]] = {
+            "PDFs": (".pdf",),
+            "Images": (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"),
+            "Documents": (".doc", ".docx", ".txt", ".md", ".csv", ".xlsx", ".pptx"),
+            "Code": (".py", ".js", ".ts", ".html", ".css", ".json", ".cpp", ".java"),
+            "Archives": (".zip", ".rar", ".7z", ".tar", ".gz"),
+            "Media": (".mp3", ".wav", ".mp4", ".mkv", ".mov"),
+        }
+
+        ext_to_cat: Dict[str, str] = {}
+        for cat, exts in categories.items():
+            for ext in exts:
+                ext_to_cat[ext] = cat
+
+        moves: List[Dict[str, str]] = []
+        for item in sorted(target.iterdir()):
+            if not item.is_file():
+                continue
+            ext = item.suffix.lower()
+            if ext in (".lnk", ".url", ".ini", ".exe", ".msi"):
+                continue
+            cat = ext_to_cat.get(ext)
+            if cat is None:
+                continue
+            dest_dir = target / cat
+            dest_file = _unique_dest_path(dest_dir / item.name)
+            moves.append({"src": str(item), "dst": str(dest_file)})
+
+        if not moves:
+            return f"No loose files needed organizing in {target.name}."
+
+        if dry_run:
+            return f"[Dry-Run] Would organize {len(moves)} files in {target.name}"
+
+        executed: List[Dict[str, str]] = []
+        for mv in moves:
+            src_p = Path(mv["src"])
+            dst_p = Path(mv["dst"])
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src_p), str(dst_p))
+            executed.append(mv)
+
+        jpath = journal_path or (ASSETS_DIR / "audit_journal.json")
+        jpath.parent.mkdir(parents=True, exist_ok=True)
+        history: List[dict] = []
+        if jpath.exists():
+            try:
+                history = json.loads(jpath.read_text(encoding="utf-8"))
+            except Exception:
+                history = []
+        history.append({"timestamp": datetime.now().isoformat(), "folder": str(target), "moves": executed})
+        jpath.write_text(json.dumps(history[-15:], indent=2), encoding="utf-8")
+        return f"Organized {len(executed)} files in {target.name} (reversible via 'rollback organize')."
+
+    @staticmethod
+    def rollback_last_organize(journal_path: Optional[Path] = None) -> str:
+        """Undo the most recent folder organization transaction from the audit journal."""
+        jpath = journal_path or (ASSETS_DIR / "audit_journal.json")
+        if not jpath.exists():
+            return "No organize history found to roll back."
+        try:
+            history = json.loads(jpath.read_text(encoding="utf-8"))
+        except Exception:
+            return "Audit journal could not be read."
+        if not history:
+            return "No organize transactions left to roll back."
+
+        last_tx = history.pop()
+        restored = 0
+        created_dirs = set()
+        for mv in reversed(last_tx.get("moves", [])):
+            src_p = Path(mv["src"])
+            dst_p = Path(mv["dst"])
+            if dst_p.exists():
+                created_dirs.add(dst_p.parent)
+                target_restore = _unique_dest_path(src_p)
+                shutil.move(str(dst_p), str(target_restore))
+                restored += 1
+        for d in created_dirs:
+            try:
+                if d.is_dir() and not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
+                pass
+        jpath.write_text(json.dumps(history, indent=2), encoding="utf-8")
+        return f"Rolled back {restored} files to their original locations."
 

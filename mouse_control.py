@@ -328,6 +328,24 @@ class MouseController:
         elif pyautogui is not None:
             pyautogui.scroll(clicks, _pause=False)
 
+    def zoom(self, delta_steps: int) -> None:
+        """Send Ctrl+Wheel zoom event (positive = zoom in, negative = zoom out)."""
+        if self.dry_run or delta_steps == 0:
+            return
+        if IS_WINDOWS:
+            ctrl_vk = VK_MAP["ctrl"]
+            self._send_vk(ctrl_vk, key_up=False)
+            try:
+                self._send_mouse_event(MOUSEEVENTF_WHEEL, mouse_data=int(delta_steps * 120) & 0xFFFFFFFF)
+            finally:
+                self._send_vk(ctrl_vk, key_up=True)
+        elif pyautogui is not None:
+            pyautogui.keyDown("ctrl", _pause=False)
+            try:
+                pyautogui.scroll(delta_steps * 120, _pause=False)
+            finally:
+                pyautogui.keyUp("ctrl", _pause=False)
+
     def _send_vk(self, vk: int, key_up: bool = False) -> None:
         if self.dry_run:
             return

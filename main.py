@@ -9,8 +9,8 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, scrolledtext
-from typing import Optional
+from tkinter import filedialog, messagebox, scrolledtext
+from typing import List, Optional
 
 import cv2
 import numpy as np
@@ -18,10 +18,12 @@ from PIL import Image, ImageTk
 
 from ai import AIAssistant
 from config import BUNDLE_DIR, AppConfig
+from custom_gestures import CustomGestureClassifier, extract_landmark_features
 from gestures import GestureEngine, GestureResult, InteractionMode
 from hand_tracking import HandTracker, draw_hud_overlay
 from hud_effects import HudEffectsEngine
 from mini_hud import MiniHudOverlay
+from mission_hud import MissionControlWindow
 from virtual_keyboard import VirtualKeyboardWindow
 from voice import VoiceAssistant
 
@@ -68,6 +70,9 @@ GESTURE_GUIDE = (
     "• BRIGHTNESS Mode (Left 3-Finger) -> Hand height = Brightness\n"
     "• MEDIA Mode (Left 2-Finger)      -> Palm=Play/Pause, Swipe=Next/Prev\n"
     "• APPS Mode (Left Rock Sign)      -> 1=Chrome, 2=VS Code, 3=Explorer, 4=Calc, 5=Notepad\n"
+    "• Two-Hand Pinch In/Out          -> Pinch-to-Zoom (Ctrl+Wheel / 3D Mission Zoom)\n"
+    "• MISSION Mode                   -> Steer 3D Spacecraft (Open Palm 0.5s = Reset)\n"
+    "• Gesture Studio                 -> Train custom ML hand poses to any action\n"
 )
 
 
@@ -98,8 +103,13 @@ class GestureJarvisApp:
         self._photo_ref: Optional[ImageTk.PhotoImage] = None
         self._hud_effects = HudEffectsEngine()
         self._reactor_angle: float = 0.0
+        self._studio_lock = threading.Lock()
+        self._capture_active = False
+        self._capture_goal = 30
+        self._capture_samples: List[np.ndarray] = []
 
         self.ai = AIAssistant(config)
+        self.custom_classifier = CustomGestureClassifier()
         self.engine = GestureEngine(
             config=config,
             on_toggle_keyboard=self._toggle_keyboard_from_thread,
@@ -107,6 +117,11 @@ class GestureJarvisApp:
             on_keyboard_press=self._press_keyboard_from_thread,
             on_merge_folders=self._merge_folders_from_thread,
             on_event=self.log_message,
+            custom_classifier=self.custom_classifier,
+            on_custom_action=self._handle_custom_gesture_action,
+            on_mission_steer=lambda nx, ny: self._ui_queue.put(("mission_steer", nx, ny)),
+            on_mission_zoom=lambda dz: self._ui_queue.put(("mission_zoom", dz)),
+            on_mission_reset=lambda: self._ui_queue.put(("mission_reset",)),
         )
         self.keyboard = VirtualKeyboardWindow(
             parent=self.root,
@@ -114,6 +129,7 @@ class GestureJarvisApp:
             on_close=self._on_keyboard_closed,
         )
         self.mini_hud = MiniHudOverlay(self.root)
+        self.mission_hud = MissionControlWindow(self.root)
         self.voice = VoiceAssistant(
             config=config,
             engine=self.engine,
@@ -124,6 +140,7 @@ class GestureJarvisApp:
             on_wake_ui=self._wake_ui_from_thread,
             on_sleep_ui=self._sleep_ui_from_thread,
             on_close_app=self._close_app_from_thread,
+            on_open_mission=lambda: self.root.after(0, self.open_mission_control),
         )
 
         # Tk variables
@@ -163,6 +180,8 @@ class GestureJarvisApp:
         ).pack(side=tk.LEFT, pady=12)
 
         self._make_btn(header, "Settings", self.open_settings_dialog).pack(side=tk.RIGHT, padx=(0, 12), pady=10)
+        self._make_btn(header, "Gesture Studio", self.open_gesture_studio).pack(side=tk.RIGHT, padx=(0, 6), pady=10)
+        self._make_btn(header, "3D Mission Twin", self.open_mission_control, accent=True).pack(side=tk.RIGHT, padx=(0, 6), pady=10)
 
         tk.Label(
             header,
@@ -245,6 +264,9 @@ class GestureJarvisApp:
             ("Show Desktop", lambda: self._run_quick("minimize all")),
             ("Play / Pause", lambda: self._run_quick("play pause")),
             ("Merge Folders", lambda: self._run_quick("merge folders")),
+            ("Organize Desk", lambda: self._run_quick("organize desktop")),
+            ("Rollback Org", lambda: self._run_quick("rollback organize")),
+            ("Coding Mode", lambda: self._run_quick("coding mode")),
             ("Test Voice", lambda: self.voice.execute_command("hello", speak_response=True)),
             ("Open Shots", self.open_screenshots_folder),
         ]
@@ -387,7 +409,184 @@ class GestureJarvisApp:
         if mode == InteractionMode.KEYBOARD:
             self.keyboard.show()
             self.engine.keyboard_visible = True
+        elif mode == InteractionMode.MISSION:
+            self.mission_hud.show()
         self._refresh_mode_buttons()
+
+    def open_mission_control(self) -> None:
+        """Open the 3D Spacecraft Digital Twin and switch tracking into MISSION mode."""
+        self.engine.set_mode(InteractionMode.MISSION)
+        self.mission_hud.show()
+        self._refresh_mode_buttons()
+
+    def _handle_custom_gesture_action(self, act_type: str, act_arg: str) -> str:
+        kind = act_type.strip().lower()
+        if kind == "command" and act_arg.strip():
+            return self.voice.execute_command(act_arg.strip(), speak_response=self.config.tts_enabled)
+        if kind == "mode" and act_arg.strip().upper() == "MISSION":
+            self.root.after(0, self.open_mission_control)
+            return "Switched to 3D Spacecraft Mission Control mode."
+        return ""
+
+    def _capture_studio_frame(self, hands) -> None:
+        if not hands:
+            return
+        with self._studio_lock:
+            if not self._capture_active or len(self._capture_samples) >= self._capture_goal:
+                return
+            feat = extract_landmark_features(hands[0])
+            self._capture_samples.append(feat)
+            if len(self._capture_samples) >= self._capture_goal:
+                self._capture_active = False
+
+    def open_gesture_studio(self) -> None:
+        """Open Personal ML Gesture Studio to record live poses and train the on-device classifier."""
+        win = tk.Toplevel(self.root)
+        win.title("JARVIS // Personal ML Gesture Studio")
+        win.configure(bg=BG_DARK)
+        win.geometry("560x540")
+        win.transient(self.root)
+
+        card = tk.Frame(win, bg=BG_PANEL, padx=16, pady=14)
+        card.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+
+        tk.Label(
+            card,
+            text="Train custom on-device 3D hand poses (KNN classifier, <1s training).",
+            bg=BG_PANEL,
+            fg=ACCENT,
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 10))
+
+        form = tk.Frame(card, bg=BG_PANEL)
+        form.pack(fill=tk.X)
+
+        var_name = tk.StringVar(value="SALUTE")
+        var_type = tk.StringVar(value="command")
+        var_arg = tk.StringVar(value="mission control")
+        var_studio_status = tk.StringVar(value="Step 1: Click 'Record 30 Frames' while holding your pose.")
+
+        tk.Label(form, text="Gesture Name", bg=BG_PANEL, fg=TEXT_MAIN, font=("Segoe UI", 9)).grid(row=0, column=0, sticky="w", pady=4)
+        tk.Entry(form, textvariable=var_name, bg="#091321", fg=TEXT_MAIN, insertbackground=ACCENT, relief=tk.FLAT).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(form, text="Action Type", bg=BG_PANEL, fg=TEXT_MAIN, font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w", pady=4)
+        type_row = tk.Frame(form, bg=BG_PANEL)
+        type_row.grid(row=1, column=1, sticky="w", pady=4, padx=(8, 0))
+        for opt in ("command", "app", "hotkey", "mode"):
+            tk.Radiobutton(
+                type_row,
+                text=opt,
+                value=opt,
+                variable=var_type,
+                bg=BG_PANEL,
+                fg=TEXT_MAIN,
+                selectcolor="#091321",
+                activebackground=BG_PANEL,
+                font=("Segoe UI", 8),
+            ).pack(side=tk.LEFT, padx=4)
+
+        tk.Label(form, text="Action Target", bg=BG_PANEL, fg=TEXT_MAIN, font=("Segoe UI", 9)).grid(row=2, column=0, sticky="w", pady=4)
+        tk.Entry(form, textvariable=var_arg, bg="#091321", fg=TEXT_MAIN, insertbackground=ACCENT, relief=tk.FLAT).grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
+        form.columnconfigure(1, weight=1)
+
+        tk.Label(
+            card,
+            textvariable=var_studio_status,
+            bg="#091321",
+            fg=TEXT_MAIN,
+            font=("Consolas", 9),
+            anchor="w",
+            padx=8,
+            pady=8,
+        ).pack(fill=tk.X, pady=10)
+
+        listbox = tk.Listbox(
+            card,
+            bg="#060c16",
+            fg="#bfefff",
+            selectbackground=ACCENT_ALT,
+            selectforeground="#04101c",
+            relief=tk.FLAT,
+            font=("Consolas", 9),
+            height=10,
+        )
+        listbox.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        studio_keys: List[str] = []
+
+        def _refresh_list() -> None:
+            listbox.delete(0, tk.END)
+            studio_keys.clear()
+            for gname, info in sorted(self.custom_classifier.gestures.items()):
+                studio_keys.append(gname)
+                scount = len(info.get("samples", []))
+                listbox.insert(
+                    tk.END,
+                    f"{gname:<14} [{info.get('action_type', 'command')}] -> {info.get('action_arg', '')} ({scount} samples)",
+                )
+
+        def _poll_capture() -> None:
+            if not win.winfo_exists():
+                return
+            with self._studio_lock:
+                captured = len(self._capture_samples)
+                goal = self._capture_goal
+                active = self._capture_active
+            if active:
+                var_studio_status.set(f"Capturing pose: {captured} / {goal} frames...")
+                win.after(80, _poll_capture)
+            elif captured >= goal and goal > 0:
+                var_studio_status.set(f"Captured {captured} frames! Click 'Train & Save Model'.")
+
+        def _start_capture() -> None:
+            if not self._camera_running:
+                var_studio_status.set("Start Camera first to capture live hand landmarks.")
+                return
+            with self._studio_lock:
+                self._capture_samples = []
+                self._capture_goal = 30
+                self._capture_active = True
+            var_studio_status.set("Capturing pose: 0 / 30 frames... hold pose steady.")
+            win.after(80, _poll_capture)
+
+        def _train_and_save() -> None:
+            gname = var_name.get().strip().upper()
+            if not gname:
+                messagebox.showwarning("Gesture Studio", "Please enter a gesture name.", parent=win)
+                return
+            with self._studio_lock:
+                samples = list(self._capture_samples)
+            if len(samples) < 5:
+                messagebox.showwarning("Gesture Studio", "Record at least 5 frames first.", parent=win)
+                return
+            scount = self.custom_classifier.add_gesture_samples(
+                gname,
+                samples,
+                action_type=var_type.get().strip() or "command",
+                action_arg=var_arg.get().strip(),
+            )
+            classes = len(self.custom_classifier.gestures)
+            var_studio_status.set(f"Saved & trained '{gname}' ({scount} samples, {classes} total classes).")
+            self.log_message(f"Gesture Studio: Trained '{gname}' -> {var_type.get()}:{var_arg.get()} ({scount} samples).")
+            _refresh_list()
+
+        def _delete_selected() -> None:
+            sel = listbox.curselection()
+            if not sel:
+                return
+            key = studio_keys[sel[0]]
+            self.custom_classifier.delete_gesture(key)
+            var_studio_status.set(f"Deleted custom gesture '{key}'.")
+            self.log_message(f"Gesture Studio: Deleted '{key}'.")
+            _refresh_list()
+
+        btn_row = tk.Frame(card, bg=BG_PANEL)
+        btn_row.pack(fill=tk.X)
+        self._make_btn(btn_row, "Record 30 Frames", _start_capture, accent=True).pack(side=tk.LEFT, padx=(0, 6))
+        self._make_btn(btn_row, "Train & Save Model", _train_and_save).pack(side=tk.LEFT, padx=6)
+        self._make_btn(btn_row, "Delete Selected", _delete_selected).pack(side=tk.LEFT, padx=6)
+        self._make_btn(btn_row, "Close", win.destroy).pack(side=tk.RIGHT)
+        _refresh_list()
 
     def _refresh_mode_buttons(self) -> None:
         active = self.engine.mode
@@ -614,7 +813,7 @@ class GestureJarvisApp:
         win = tk.Toplevel(self.root)
         win.title("JARVIS Settings")
         win.configure(bg=BG_DARK)
-        win.geometry("500x520")
+        win.geometry("500x560")
         win.transient(self.root)
         win.grab_set()
 
@@ -633,6 +832,7 @@ class GestureJarvisApp:
             "tts_neural_voice": tk.StringVar(value=self.config.tts_neural_voice),
             "camera_index": tk.StringVar(value=str(self.config.camera_index)),
             "wake_word": tk.StringVar(value=self.config.wake_word),
+            "critical_passphrase": tk.StringVar(value=self.config.critical_passphrase),
             "merge_move_files": tk.BooleanVar(value=self.config.merge_move_files),
         }
 
@@ -648,6 +848,7 @@ class GestureJarvisApp:
             ("Neural Voice (e.g. en-IN-PrabhatNeural)", "tts_neural_voice", False),
             ("Camera Index (0, 1, 2)", "camera_index", False),
             ("Wake Word", "wake_word", False),
+            ("Safety Passphrase (optional)", "critical_passphrase", True),
         ]
         for row_idx, (label, key, masked) in enumerate(specs):
             tk.Label(form, text=label, bg=BG_PANEL, fg=TEXT_MAIN, font=("Segoe UI", 9), anchor="w").grid(
@@ -691,6 +892,7 @@ class GestureJarvisApp:
             except ValueError:
                 pass
             self.config.wake_word = str(fields["wake_word"].get()).strip() or "jarvis"
+            self.config.critical_passphrase = str(fields["critical_passphrase"].get()).strip()
             self.config.merge_move_files = bool(fields["merge_move_files"].get())
 
             self.voice.tts.engine_pref = self.config.tts_engine
@@ -783,7 +985,10 @@ class GestureJarvisApp:
                 if self.config.mirror_camera:
                     frame = cv2.flip(frame, 1)
 
+                t_inf0 = time.perf_counter()
                 hands = tracker.process(frame)
+                infer_ms = (time.perf_counter() - t_inf0) * 1000.0
+                self._capture_studio_frame(hands)
                 if self._gesture_active:
                     res = self.engine.process_hands(hands)
                 else:
@@ -801,7 +1006,7 @@ class GestureJarvisApp:
                     frame,
                     hands,
                     frame_margin=self.config.frame_margin,
-                    status_text=status,
+                    status_text=f"{status} | {infer_ms:.1f}ms",
                     mode_text=res.mode.value,
                     hold_progress=res.hold_progress,
                     fps=fps,
@@ -811,7 +1016,7 @@ class GestureJarvisApp:
                     gesture_name=res.gesture_name,
                     action_triggered=res.action_triggered,
                 )
-                self._ui_queue.put(("frame", frame, res))
+                self._ui_queue.put(("frame", frame, res, infer_ms))
         except Exception as exc:
             self.log_message(f"Camera error: {exc}")
             self._ui_queue.put(("camera_failed",))
@@ -825,6 +1030,10 @@ class GestureJarvisApp:
     def _poll_ui_queue(self) -> None:
         latest_frame = None
         latest_result: Optional[GestureResult] = None
+        latest_infer_ms = 0.0
+        latest_mission_steer: Optional[tuple[float, float]] = None
+        mission_zoom_delta = 0.0
+        mission_reset = False
 
         while not self._ui_queue.empty():
             try:
@@ -840,10 +1049,30 @@ class GestureJarvisApp:
             elif kind == "frame":
                 latest_frame = item[1]
                 latest_result = item[2]
+                latest_infer_ms = float(item[3]) if len(item) > 3 else 0.0
+            elif kind == "mission_steer":
+                latest_mission_steer = (float(item[1]), float(item[2]))
+            elif kind == "mission_zoom":
+                mission_zoom_delta += float(item[1])
+            elif kind == "mission_reset":
+                mission_reset = True
             elif kind == "kb_hover":
                 self.keyboard.hit_test(item[1], item[2])
             elif kind == "camera_failed":
                 self.stop_camera()
+
+        if mission_reset:
+            if not self.mission_hud.is_visible:
+                self.mission_hud.show()
+            self.mission_hud.reset_attitude()
+        if abs(mission_zoom_delta) > 1e-4:
+            if not self.mission_hud.is_visible:
+                self.mission_hud.show()
+            self.mission_hud.zoom_delta(mission_zoom_delta)
+        if latest_mission_steer is not None:
+            if not self.mission_hud.is_visible:
+                self.mission_hud.show()
+            self.mission_hud.steer_from_hand(*latest_mission_steer)
 
         if latest_frame is not None:
             rgb = cv2.cvtColor(latest_frame, cv2.COLOR_BGR2RGB)
@@ -858,15 +1087,16 @@ class GestureJarvisApp:
             self.video_label.configure(image=self._photo_ref, text="")
 
         if latest_result is not None:
-            self.var_status.set(f"{latest_result.mode.value} // {latest_result.gesture_name}")
+            lat = f" | {latest_infer_ms:.1f}ms" if latest_infer_ms > 0 else ""
+            self.var_status.set(f"{latest_result.mode.value} // {latest_result.gesture_name}{lat}")
             if self.mini_hud.is_visible:
                 self.mini_hud.update_state(
                     latest_result.mode.value,
                     latest_result.action_triggered or latest_result.gesture_name,
                     latest_result.hold_progress,
                 )
-            if latest_result.mode != self.engine.mode:
-                self._refresh_mode_buttons()
+        if self.var_mode.get() != self.engine.mode.value:
+            self._refresh_mode_buttons()
 
         self.root.after(20, self._poll_ui_queue)
 

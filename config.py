@@ -80,6 +80,7 @@ class AppConfig:
     confirm_delete: bool = False
     show_hud_landmarks: bool = True
     enable_mini_hud: bool = True
+    critical_passphrase: str = ""  # Optional voice guard for delete/lock/organize
 
     # Two-hand Merge Folders gesture
     enable_merge_gesture: bool = True

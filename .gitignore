@@ -13,10 +13,12 @@ dist/
 # Secrets & local runtime state
 .env
 assets/settings.json
+assets/audit_journal.json
 assets/screenshots/*.png
 
-# Large downloaded model weights (auto-downloaded on first run)
+# Large downloaded / personal user model weights
 models/*.task
+models/custom_gestures.*
 
 # Antigravity runtime hooks
 .github/modernize/

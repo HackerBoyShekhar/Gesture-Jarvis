@@ -626,5 +626,157 @@ class TestBilingualWakeSleepAndAgent(unittest.TestCase):
             voice.shutdown()
 
 
+class TestAerospaceUpgrades(unittest.TestCase):
+    def test_custom_gesture_classifier_train_predict_open_set_and_engine(self) -> None:
+        from custom_gestures import CustomGestureClassifier, extract_landmark_features
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ds_path = Path(tmp) / "custom_gestures.json"
+            mdl_path = Path(tmp) / "custom_gestures.pkl"
+            clf = CustomGestureClassifier(dataset_path=ds_path, model_path=mdl_path)
+
+            pose_a = make_hand((1, 0, 1, 0, 1), palm_xy=(0.5, 0.5), thumb_index_ratio=0.90)
+            pose_b = make_hand((0, 0, 1, 1, 1), palm_xy=(0.45, 0.55), thumb_index_ratio=0.90)
+            samples_a = [extract_landmark_features(pose_a) for _ in range(8)]
+            samples_b = [extract_landmark_features(pose_b) for _ in range(8)]
+
+            clf.add_gesture_samples("salute", samples_a, action_type="app", action_arg="calculator")
+            clf.add_gesture_samples("trident", samples_b, action_type="command", action_arg="battery kitni hai")
+
+            pred_a = clf.predict(pose_a)
+            self.assertIsNotNone(pred_a)
+            self.assertEqual(pred_a[0], "SALUTE")
+            self.assertGreaterEqual(pred_a[1], 0.78)
+
+            pred_b = clf.predict(pose_b)
+            self.assertIsNotNone(pred_b)
+            self.assertEqual(pred_b[0], "TRIDENT")
+
+            # Open-set outlier rejection: skewed faraway landmarks must not match
+            outlier = make_hand((1, 0, 1, 0, 1), palm_xy=(0.5, 0.5), thumb_index_ratio=0.90)
+            bad_lms = [(x + (2.5 if idx % 2 == 0 else -1.5), y + 2.0, z) for idx, (x, y, z) in enumerate(outlier.landmarks)]
+            outlier.landmarks = bad_lms
+            self.assertIsNone(clf.predict(outlier))
+
+            # Reload from disk
+            reloaded = CustomGestureClassifier(dataset_path=ds_path, model_path=mdl_path)
+            self.assertEqual(reloaded.predict(pose_a)[0], "SALUTE")
+
+            # GestureEngine dispatch with hold gate
+            cfg = AppConfig(dry_run=True)
+            engine = GestureEngine(config=cfg, custom_classifier=reloaded)
+            r1 = engine.process_hands([pose_a], now=1.0)
+            self.assertEqual(r1.gesture_name, "HOLD_CUSTOM:SALUTE")
+            r2 = engine.process_hands([pose_a], now=1.7)
+            self.assertEqual(r2.gesture_name, "CUSTOM:SALUTE")
+            self.assertIn("calculator", (r2.action_triggered or "").lower())
+
+            # Deleting all gestures removes model file cleanly
+            reloaded.delete_gesture("SALUTE")
+            reloaded.delete_gesture("TRIDENT")
+            self.assertFalse(mdl_path.exists())
+            self.assertIsNone(reloaded.predict(pose_a))
+
+    def test_mission_mode_spacecraft_and_two_hand_pinch_zoom(self) -> None:
+        from mission_hud import SpacecraftRenderer
+
+        renderer = SpacecraftRenderer()
+        segs0 = renderer.project(640, 480)
+        self.assertGreater(len(segs0), 15)
+        renderer.set_attitude(42.0, 95.0)
+        renderer.adjust_zoom(0.4)
+        segs1 = renderer.project(640, 480)
+        self.assertNotEqual(segs0, segs1)
+        renderer.reset()
+        self.assertEqual((renderer.pitch_deg, renderer.yaw_deg, renderer.zoom), (18.0, -28.0, 1.0))
+
+        steers: List[Tuple[float, float]] = []
+        zooms: List[float] = []
+        resets: List[bool] = []
+        cfg = AppConfig(dry_run=True)
+        engine = GestureEngine(
+            config=cfg,
+            on_mission_steer=lambda x, y: steers.append((x, y)),
+            on_mission_zoom=lambda dz: zooms.append(dz),
+            on_mission_reset=lambda: resets.append(True),
+        )
+        engine.set_mode(InteractionMode.MISSION)
+
+        # Steer & Pinky Clutch Freeze
+        r_steer = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.62, 0.38))], now=1.0)
+        self.assertEqual(r_steer.gesture_name, "MISSION_STEER")
+        self.assertEqual(len(steers), 1)
+        r_clutch = engine.process_hands([make_hand((0, 0, 0, 0, 1), palm_xy=(0.80, 0.80))], now=1.1)
+        self.assertEqual(r_clutch.gesture_name, "CLUTCH_PAUSE")
+        self.assertEqual(len(steers), 1)
+
+        # Open Palm 0.5s reset
+        engine.process_hands([make_hand((1, 1, 1, 1, 1))], now=2.0)
+        r_reset = engine.process_hands([make_hand((1, 1, 1, 1, 1))], now=2.6)
+        self.assertEqual(r_reset.gesture_name, "MISSION_RESET")
+        self.assertEqual(len(resets), 1)
+
+        # Two-Hand Pinch-to-Zoom in MISSION mode
+        l1 = make_hand((1, 1, 0, 0, 0), handedness="Left", palm_xy=(0.35, 0.50), thumb_index_ratio=0.25)
+        r1 = make_hand((0, 1, 0, 0, 0), handedness="Right", palm_xy=(0.65, 0.50), thumb_index_ratio=0.25)
+        z_ready = engine.process_hands([l1, r1], now=3.0)
+        self.assertEqual(z_ready.gesture_name, "PINCH_ZOOM_READY")
+
+        l2 = make_hand((1, 1, 0, 0, 0), handedness="Left", palm_xy=(0.20, 0.50), thumb_index_ratio=0.25)
+        r2 = make_hand((0, 1, 0, 0, 0), handedness="Right", palm_xy=(0.80, 0.50), thumb_index_ratio=0.25)
+        z_spread = engine.process_hands([l2, r2], now=3.1)
+        self.assertEqual(z_spread.gesture_name, "PINCH_ZOOM")
+        self.assertGreater(zooms[0], 0.0)
+
+        # Same Two-Hand Pinch-to-Zoom in MOUSE mode keeps MOUSE mode and triggers Zoom
+        engine.set_mode(InteractionMode.MOUSE)
+        engine.process_hands([l1, r1], now=4.0)
+        z_mouse = engine.process_hands([l2, r2], now=4.1)
+        self.assertEqual(z_mouse.mode, InteractionMode.MOUSE)
+        self.assertIn("Zoom In", z_mouse.action_triggered or "")
+
+    def test_reversible_organizer_and_passphrase_guard(self) -> None:
+        from file_manager import FileManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            journal = root / "audit_journal.json"
+            for fname in ("report.pdf", "photo.png", "notes.txt", "main.py", "pkg.zip", "app.lnk"):
+                (root / fname).write_text("demo", encoding="utf-8")
+
+            fm = FileManager(mouse=MouseController(dry_run=True))
+            org_msg = fm.organize_folder(root, journal_path=journal)
+            self.assertIn("Organized 5 files", org_msg)
+            self.assertTrue((root / "PDFs" / "report.pdf").exists())
+            self.assertTrue((root / "Images" / "photo.png").exists())
+            self.assertTrue((root / "Documents" / "notes.txt").exists())
+            self.assertTrue((root / "Code" / "main.py").exists())
+            self.assertTrue((root / "Archives" / "pkg.zip").exists())
+            self.assertTrue((root / "app.lnk").exists())
+
+            rb_msg = fm.rollback_last_organize(journal_path=journal)
+            self.assertIn("Rolled back 5 file", rb_msg)
+            for fname in ("report.pdf", "photo.png", "notes.txt", "main.py", "pkg.zip", "app.lnk"):
+                self.assertTrue((root / fname).exists())
+
+        opened_mission = []
+        cfg = AppConfig(dry_run=True, tts_enabled=False, ai_provider="offline", critical_passphrase="apollo")
+        engine = GestureEngine(config=cfg)
+        ai = AIAssistant(cfg)
+        voice = VoiceAssistant(cfg, engine, ai, on_open_mission=lambda: opened_mission.append(True))
+        try:
+            self.assertIn("Safety passphrase required", voice.execute_command("delete file", speak_response=False))
+            self.assertIn("Safety passphrase required", voice.execute_command("lock screen", speak_response=False))
+            self.assertIn("Safety passphrase required", voice.execute_command("organize desktop", speak_response=False))
+            allowed = voice.execute_command("delete file apollo", speak_response=False)
+            self.assertNotIn("Safety passphrase required", allowed)
+            m_msg = voice.execute_command("mission control", speak_response=False)
+            self.assertEqual(engine.mode, InteractionMode.MISSION)
+            self.assertEqual(opened_mission, [True])
+            self.assertIn("Mission Control", m_msg)
+        finally:
+            voice.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

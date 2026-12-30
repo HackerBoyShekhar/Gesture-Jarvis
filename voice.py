@@ -309,6 +309,7 @@ class VoiceAssistant:
         on_wake_ui: Optional[Callable[[], None]] = None,
         on_sleep_ui: Optional[Callable[[], None]] = None,
         on_close_app: Optional[Callable[[], None]] = None,
+        on_open_mission: Optional[Callable[[], None]] = None,
     ) -> None:
         self.config = config
         self.engine = engine
@@ -319,6 +320,7 @@ class VoiceAssistant:
         self.on_wake_ui = on_wake_ui
         self.on_sleep_ui = on_sleep_ui
         self.on_close_app = on_close_app
+        self.on_open_mission = on_open_mission
 
         self.tts = TTSEngine(
             enabled=config.tts_enabled,
@@ -692,6 +694,15 @@ class VoiceAssistant:
             steps.append(f"Brightness {b}%")
         return f"{key.title()} mode activated: " + "; ".join(steps)
 
+    def _check_passphrase(self, raw_cmd: str, action_label: str) -> Optional[str]:
+        """Require configured critical_passphrase before executing high-impact commands."""
+        phrase = getattr(self.config, "critical_passphrase", "").strip()
+        if not phrase:
+            return None
+        if phrase.lower() in raw_cmd.lower():
+            return None
+        return f"Safety passphrase required to {action_label}."
+
     def execute_command(self, command: str, speak_response: bool = True) -> str:
         """Route a bilingual command (English, Hindi, Hinglish) to tools or the AI agent."""
         raw_cmd = command.strip()
@@ -778,6 +789,11 @@ class VoiceAssistant:
         elif "app mode" in low or "apps mode" in low or "launcher mode" in low:
             self.engine.set_mode(InteractionMode.APPS)
             response = "Switched to App Launcher mode."
+        elif any(k in low for k in ("mission mode", "mission control", "3d spacecraft", "3d twin")):
+            self.engine.set_mode(InteractionMode.MISSION)
+            if self.on_open_mission is not None:
+                self.on_open_mission()
+            response = "Switched to 3D Spacecraft Mission Control mode."
 
         # 5. Virtual keyboard
         elif "show keyboard" in low or "open keyboard" in low or "virtual keyboard" in low:
@@ -840,8 +856,31 @@ class VoiceAssistant:
             response = self.engine.file_manager.undo()
         elif low in ("redo", "redo that", "redo karo"):
             response = self.engine.file_manager.redo()
-        elif "delete file" in low or low in ("delete", "delete karo"):
-            response = self.engine.file_manager.delete_selected()
+        elif "delete file" in low or low in ("delete", "delete karo") or low.startswith("delete "):
+            guard = self._check_passphrase(raw_cmd, "delete selected items")
+            response = guard if guard else self.engine.file_manager.delete_selected()
+        elif "rollback organize" in low or "undo organize" in low:
+            response = self.engine.file_manager.rollback_last_organize()
+        elif (
+            "organize desktop" in low
+            or "organize downloads" in low
+            or "organize documents" in low
+            or "organize folder" in low
+        ):
+            guard = self._check_passphrase(raw_cmd, "organize folder")
+            if guard:
+                response = guard
+            else:
+                home = Path.home()
+                if "downloads" in low:
+                    target_dir = home / "Downloads"
+                elif "documents" in low:
+                    target_dir = home / "Documents"
+                else:
+                    target_dir = home / "Desktop"
+                response = self.engine.file_manager.organize_folder(
+                    target_dir, dry_run=self.config.dry_run
+                )
         elif "merge folder" in low or "merge folders" in low:
             if self.engine.on_merge_folders is not None:
                 response = self.engine.on_merge_folders()
@@ -852,7 +891,8 @@ class VoiceAssistant:
 
         # 11. System controls
         elif "lock screen" in low or "lock computer" in low or "lock pc" in low:
-            response = self.engine.launcher.lock_screen()
+            guard = self._check_passphrase(raw_cmd, "lock the screen")
+            response = guard if guard else self.engine.launcher.lock_screen()
         elif "minimize all" in low or "show desktop" in low or "sab minimize" in low:
             response = self.engine.launcher.minimize_all_windows()
         elif "switch window" in low or "task switch" in low or "alt tab" in low:

@@ -27,6 +27,7 @@ class InteractionMode(str, Enum):
     MEDIA = "MEDIA"
     APPS = "APPS"
     KEYBOARD = "KEYBOARD"
+    MISSION = "MISSION"
 
 
 @dataclass
@@ -58,6 +59,11 @@ class GestureEngine:
         on_keyboard_press: Optional[Callable[[int, int], Optional[str]]] = None,
         on_merge_folders: Optional[Callable[[], str]] = None,
         on_event: Optional[Callable[[str], None]] = None,
+        custom_classifier: Optional[object] = None,
+        on_custom_action: Optional[Callable[[str, str], str]] = None,
+        on_mission_steer: Optional[Callable[[float, float], None]] = None,
+        on_mission_zoom: Optional[Callable[[float], None]] = None,
+        on_mission_reset: Optional[Callable[[], None]] = None,
     ) -> None:
         self.config = config
         self.mouse = mouse or MouseController(
@@ -115,6 +121,13 @@ class GestureEngine:
         self._dwell_anchor: Optional[Tuple[int, int]] = None
         self._dwell_start: float = 0.0
         self._dwell_cooldown_until: float = 0.0
+        self.custom_classifier = custom_classifier
+        self.on_custom_action = on_custom_action
+        self.on_mission_steer = on_mission_steer
+        self.on_mission_zoom = on_mission_zoom
+        self.on_mission_reset = on_mission_reset
+        self._prev_zoom_dist: Optional[float] = None
+        self._prev_zoom_ts: float = 0.0
 
     def set_mode(self, mode: InteractionMode) -> None:
         if self.mode != mode:
@@ -282,9 +295,65 @@ class GestureEngine:
 
         return None
 
+    def _detect_two_hand_zoom(
+        self, hands: List[HandData], mode: InteractionMode, ts: float
+    ) -> Optional[GestureResult]:
+        """Detect two-hand pinch spread/pinch to zoom (3D Twin in MISSION mode, Ctrl+Wheel otherwise)."""
+        if len(hands) < 2:
+            self._prev_zoom_dist = None
+            return None
+
+        h1, h2 = hands[0], hands[1]
+        both_pinch = (
+            h1.thumb_index_ratio <= 0.38
+            and h2.thumb_index_ratio <= 0.38
+            and h1.fingers_up[2] == 0 and h1.fingers_up[3] == 0 and h1.fingers_up[4] == 0
+            and h2.fingers_up[2] == 0 and h2.fingers_up[3] == 0 and h2.fingers_up[4] == 0
+        )
+        if not both_pinch:
+            self._prev_zoom_dist = None
+            return None
+
+        dx = h1.palm_center[0] - h2.palm_center[0]
+        dy = h1.palm_center[1] - h2.palm_center[1]
+        dist = (dx * dx + dy * dy) ** 0.5
+
+        if self._prev_zoom_dist is None or (ts - self._prev_zoom_ts) > 0.45:
+            self._prev_zoom_dist = dist
+            self._prev_zoom_ts = ts
+            return GestureResult(mode=mode, gesture_name="PINCH_ZOOM_READY")
+
+        dz = dist - self._prev_zoom_dist
+        self._prev_zoom_ts = ts
+        if abs(dz) < 0.025:
+            return GestureResult(mode=mode, gesture_name="PINCH_ZOOM")
+
+        self._prev_zoom_dist = dist
+        if mode == InteractionMode.MISSION:
+            if self.on_mission_zoom is not None:
+                self.on_mission_zoom(dz * 2.5)
+            msg = f"Mission Zoom {'In' if dz > 0 else 'Out'}"
+            return GestureResult(mode=mode, gesture_name="PINCH_ZOOM", action_triggered=msg)
+
+        steps = max(-5, min(5, int(round(dz * 35.0))))
+        if steps == 0:
+            steps = 1 if dz > 0 else -1
+        self.mouse.zoom(steps)
+        msg = f"Zoom {'In' if steps > 0 else 'Out'} ({steps:+d})"
+        self._emit(msg)
+        return GestureResult(mode=mode, gesture_name="PINCH_ZOOM", action_triggered=msg)
+
     def _resolve_two_hand_mode(self, hands: List[HandData]) -> InteractionMode:
         """If two hands are visible, allow Left hand to temporarily pick control mode."""
         if len(hands) < 2:
+            return self.mode
+        # Keep active mode locked when both hands are performing Pinch-to-Zoom
+        if (
+            hands[0].thumb_index_ratio <= 0.38
+            and hands[1].thumb_index_ratio <= 0.38
+            and hands[0].fingers_up[2:] == (0, 0, 0)
+            and hands[1].fingers_up[2:] == (0, 0, 0)
+        ):
             return self.mode
         left_hand = next((h for h in hands if h.handedness == "Left"), None)
         if left_hand is None:
@@ -314,7 +383,12 @@ class GestureEngine:
         active_mode = self._resolve_two_hand_mode(hands)
         merge_res = self._detect_two_hand_merge(hands, active_mode, ts)
         if merge_res is not None:
+            self._prev_zoom_dist = None
             return merge_res
+
+        zoom_res = self._detect_two_hand_zoom(hands, active_mode, ts)
+        if zoom_res is not None:
+            return zoom_res
 
         primary = next((h for h in hands if h.handedness == "Right"), hands[0])
         self._palm_history.append((ts, primary.palm_center[0], primary.palm_center[1]))
@@ -327,6 +401,8 @@ class GestureEngine:
             return self._handle_media_mode(primary, active_mode, ts)
         if active_mode == InteractionMode.APPS:
             return self._handle_apps_mode(primary, active_mode, ts)
+        if active_mode == InteractionMode.MISSION:
+            return self._handle_mission_mode(primary, active_mode, ts)
         if active_mode == InteractionMode.KEYBOARD or self.keyboard_visible:
             return self._handle_keyboard_mode(primary, active_mode, ts)
 
@@ -645,5 +721,81 @@ class GestureEngine:
                 return GestureResult(mode=mode, gesture_name="LOCK_SCREEN", action_triggered=msg, hold_progress=1.0)
             return GestureResult(mode=mode, gesture_name="HOLD_LOCK_SCREEN", hold_progress=prog)
 
+        # 9. Personal ML-Trained Custom Gestures (open-set guarded KNN)
+        if self.custom_classifier is not None:
+            match = self.custom_classifier.predict(hand)
+            if match is not None:
+                cname, conf, act_type, act_arg = match
+                fired, prog = self._check_hold(f"custom_{cname}", 0.55, 1.4, ts)
+                if fired:
+                    msg = self._dispatch_custom_gesture(cname, act_type, act_arg, conf)
+                    return GestureResult(
+                        mode=mode,
+                        gesture_name=f"CUSTOM:{cname}",
+                        action_triggered=msg,
+                        hold_progress=1.0,
+                    )
+                return GestureResult(
+                    mode=mode,
+                    gesture_name=f"HOLD_CUSTOM:{cname}",
+                    hold_progress=prog,
+                )
+
         self._reset_hold()
         return GestureResult(mode=mode, gesture_name="IDLE")
+
+    def _dispatch_custom_gesture(
+        self, cname: str, act_type: str, act_arg: str, conf: float
+    ) -> str:
+        """Execute the configured action for a matched custom ML gesture."""
+        if self.on_custom_action is not None:
+            msg = self.on_custom_action(act_type, act_arg)
+            if msg:
+                self._emit(msg)
+                return msg
+        kind = act_type.strip().lower()
+        if kind == "app" and act_arg:
+            msg = self.launcher.open_app(act_arg)
+        elif kind == "hotkey" and act_arg:
+            keys = [k.strip() for k in act_arg.replace("+", ",").split(",") if k.strip()]
+            if keys:
+                self.mouse.send_hotkey(*keys)
+            msg = f"Custom Hotkey {act_arg}"
+        elif kind == "mode" and act_arg:
+            try:
+                self.set_mode(InteractionMode(act_arg.strip().upper()))
+                msg = f"Mode -> {act_arg.strip().upper()}"
+            except ValueError:
+                msg = f"Unknown mode: {act_arg}"
+        else:
+            msg = f"Custom {cname} ({conf:.0%}): {act_arg or kind}"
+        self._emit(msg)
+        return msg
+
+    def _handle_mission_mode(
+        self, hand: HandData, mode: InteractionMode, ts: float
+    ) -> GestureResult:
+        """Steer, clutch-freeze, or reset the 3D Spacecraft Digital Twin."""
+        f = hand.fingers_up
+        if f == (1, 1, 1, 1, 1):
+            fired, prog = self._check_hold("mission_reset", 0.5, 1.5, ts)
+            if fired:
+                if self.on_mission_reset is not None:
+                    self.on_mission_reset()
+                msg = "Mission Attitude Reset"
+                self._emit(msg)
+                return GestureResult(
+                    mode=mode,
+                    gesture_name="MISSION_RESET",
+                    action_triggered=msg,
+                    hold_progress=1.0,
+                )
+            return GestureResult(mode=mode, gesture_name="HOLD_MISSION_RESET", hold_progress=prog)
+
+        self._reset_hold()
+        if f == (0, 0, 0, 0, 1):
+            return GestureResult(mode=mode, gesture_name="CLUTCH_PAUSE")
+
+        if self.on_mission_steer is not None:
+            self.on_mission_steer(hand.palm_center[0], hand.palm_center[1])
+        return GestureResult(mode=mode, gesture_name="MISSION_STEER")
