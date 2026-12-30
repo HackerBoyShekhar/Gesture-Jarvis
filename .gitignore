@@ -21,6 +21,7 @@ assets/screenshots/*.png
 models/*.task
 models/custom_gestures.*
 models/operator_bio.json
+models/voice_training.json
 
 # Antigravity runtime hooks
 .github/modernize/

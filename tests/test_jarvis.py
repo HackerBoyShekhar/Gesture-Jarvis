@@ -985,6 +985,55 @@ class TestDefenseGradeSuite(unittest.TestCase):
         self.assertEqual(false_actions, 0)
         self.assertLess(mean_ms, 2.0)
 
+    def test_trained_hinglish_nlu_asr_scoring_and_voice_trainer(self) -> None:
+        from voice import _prepare_tts_text
+        from voice_nlu import (
+            VoiceTrainer,
+            clean_search_topic,
+            normalize_bilingual,
+            pick_best_transcript,
+            resolve_app_fuzzy,
+        )
+
+        # ASR phonetic + Devanagari corrections
+        self.assertIn("notepad", normalize_bilingual("भाई note pad khol de"))
+        self.assertEqual(normalize_bilingual("utha jao jarves"), "uth jao jarves")
+        self.assertIn("volume up", normalize_bilingual("awaaj badao"))
+        self.assertEqual(clean_search_topic("bhai mujhe batao ki black hole kya hota hai"), "black hole")
+        self.assertEqual(resolve_app_fuzzy("calculater", ["chrome", "calculator", "notepad"]), "calculator")
+
+        # Dual EN+HI candidate scoring picks meaningful Hinglish over noisy gibberish
+        best = pick_best_transcript([
+            ("by note that call", 0.72),
+            ("भाई नोटपैड खोलो", 0.70),
+        ])
+        self.assertEqual(best, "भाई नोटपैड खोलो")
+
+        # Speech cleaner strips markdown/links cleanly
+        self.assertEqual(_prepare_tts_text("**Hello** check [docs](https://example.com) `code`"), "Hello check docs code")
+
+        # Custom VoiceTrainer rule training & VoiceAssistant casual Hinglish execution
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = VoiceTrainer(rules_path=Path(tmp) / "vt.json")
+            cfg = AppConfig(dry_run=True, tts_enabled=False, ai_provider="offline")
+            eng = GestureEngine(config=cfg)
+            ai = AIAssistant(cfg)
+            voice = VoiceAssistant(cfg, eng, ai)
+            voice.trainer = trainer
+            try:
+                msg_learn = voice.execute_command("train kaam shuru karo to coding mode", speak_response=False)
+                self.assertIn("Learned voice rule", msg_learn)
+                r_custom = voice.execute_command("bhai kaam shuru karo", speak_response=False)
+                self.assertIn("Coding mode activated", r_custom)
+
+                r_casual = voice.execute_command("bhai note pad khol de yaar", speak_response=False)
+                self.assertIn("notepad", r_casual.lower())
+
+                r_scroll = voice.execute_command("neeche scroll karo", speak_response=False)
+                self.assertEqual(r_scroll, "Scrolled down.")
+            finally:
+                voice.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

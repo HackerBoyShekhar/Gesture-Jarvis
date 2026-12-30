@@ -15,17 +15,32 @@ from ai import AIAssistant
 from config import AppConfig
 from file_manager import FileManager
 from gestures import GestureEngine, InteractionMode
+from voice_nlu import (
+    VoiceTrainer,
+    normalize_bilingual,
+    pick_best_transcript,
+    resolve_app_fuzzy,
+    strip_hinglish_fillers,
+)
+
+
+def _prepare_tts_text(text: str) -> str:
+    """Strip markdown syntax/URLs so neural TTS reads naturally."""
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    s = re.sub(r"[`*_#>~]", " ", s)
+    s = re.sub(r"https?://\S+", "", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 class TTSEngine:
-    """Thread-safe asynchronous Text-to-Speech using WinRT OneCore (Windows), pyttsx3, or SAPI."""
+    """Thread-safe asynchronous Text-to-Speech using Edge Neural (cascaded), WinRT, or SAPI."""
 
     def __init__(
         self,
         enabled: bool = True,
         dry_run: bool = False,
         engine_pref: str = "auto",
-        neural_voice: str = "en-IN-PrabhatNeural",
+        neural_voice: str = "en-GB-RyanNeural",
         airgap_mode: bool = False,
         on_log: Optional[Callable[[str], None]] = None,
     ) -> None:
@@ -51,7 +66,7 @@ class TTSEngine:
         self._queue.put(text.strip())
 
     def _speak_edge_tts(self, text: str) -> bool:
-        """Speak using Microsoft Edge Neural voices if edge-tts + pygame are installed."""
+        """Speak using Microsoft Edge Neural voices with automatic fallback cascade on 1006."""
         import asyncio
         import tempfile
 
@@ -60,24 +75,43 @@ class TTSEngine:
             import edge_tts  # type: ignore
             import pygame  # type: ignore
 
-            # Pick Hindi neural voice if Devanagari characters are present
-            has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in text)
-            voice_name = "hi-IN-MadhurNeural" if has_devanagari else (self.neural_voice or "en-IN-PrabhatNeural")
+            clean_text = _prepare_tts_text(text)[:650]
+            if not clean_text:
+                return False
 
-            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-                mp3_path = tmp.name
+            has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in clean_text)
+            if has_devanagari:
+                voice_candidates = ["hi-IN-MadhurNeural", "hi-IN-SwaraNeural"]
+            else:
+                pref = (self.neural_voice or "en-GB-RyanNeural").strip()
+                voice_candidates = []
+                for v in (pref, "en-GB-RyanNeural", "en-US-GuyNeural", "en-IN-NeerjaNeural"):
+                    if v and v not in voice_candidates:
+                        voice_candidates.append(v)
 
-            async def _gen() -> None:
-                comm = edge_tts.Communicate(text[:600], voice=voice_name)
-                await comm.save(mp3_path)
+            synthesized = False
+            for v_name in voice_candidates:
+                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+                    mp3_path = tmp.name
+                try:
+                    async def _gen(vn: str = v_name) -> None:
+                        comm = edge_tts.Communicate(clean_text, voice=vn, rate="+6%")
+                        await comm.save(mp3_path)
 
-            asyncio.run(_gen())
-            target = Path(mp3_path)
-            if not target.exists() or target.stat().st_size < 200:
+                    asyncio.run(_gen())
+                    target = Path(mp3_path)
+                    if target.exists() and target.stat().st_size >= 200:
+                        synthesized = True
+                        break
+                except Exception:
+                    Path(mp3_path).unlink(missing_ok=True)
+                    mp3_path = ""
+
+            if not synthesized or not mp3_path:
                 return False
 
             if not pygame.mixer.get_init():
-                pygame.mixer.init()
+                pygame.mixer.init(frequency=24000, size=-16, channels=2, buffer=1024)
             pygame.mixer.music.load(mp3_path)
             pygame.mixer.music.play()
             while pygame.mixer.music.get_busy() and not self._stop_event.is_set():
@@ -224,79 +258,6 @@ class TTSEngine:
         self._queue.put(None)
 
 
-_HINDI_REPLACEMENTS = (
-    ("जार्विस", "jarvis"),
-    ("जारविस", "jarvis"),
-    ("उठ जाओ", "uth jao"),
-    ("उठ जा", "uth jao"),
-    ("उठो", "uth jao"),
-    ("जाग जाओ", "uth jao"),
-    ("सो जाओ", "so jao"),
-    ("सो जा", "so jao"),
-    ("चुप हो जाओ", "so jao"),
-    ("बंद हो जाओ", "band ho jao"),
-    ("खोल दो", "open"),
-    ("खोलो", "open"),
-    ("खोलिए", "open"),
-    ("चलाओ", "play"),
-    ("बजाओ", "play"),
-    ("रोक दो", "pause"),
-    ("रोको", "pause"),
-    ("अगला गाना", "next song"),
-    ("पिछला गाना", "previous song"),
-    ("आवाज़", "volume"),
-    ("आवाज", "volume"),
-    ("वॉल्यूम", "volume"),
-    ("बढ़ाओ", "up"),
-    ("तेज करो", "up"),
-    ("ज़्यादा करो", "up"),
-    ("कम करो", "down"),
-    ("धीमा करो", "down"),
-    ("घटाओ", "down"),
-    ("रोशनी", "brightness"),
-    ("ब्राइटनेस", "brightness"),
-    ("स्क्रीनशॉट", "screenshot"),
-    ("कॉपी", "copy"),
-    ("पेस्ट", "paste"),
-    ("मिलाओ", "merge folders"),
-    ("मर्ज", "merge folders"),
-    ("कीबोर्ड", "keyboard"),
-    ("लॉक", "lock screen"),
-    ("कितने बजे", "what time"),
-    ("समय", "what time"),
-    ("टाइम", "what time"),
-    ("तारीख", "what is the date"),
-    ("बैटरी", "battery"),
-    ("कैसे हो", "kaise ho"),
-    ("क्या हाल है", "kaise ho"),
-    ("कौन हो", "who are you"),
-    ("तुम्हारा नाम", "who are you"),
-    ("शुक्रिया", "thank you"),
-    ("धन्यवाद", "thank you"),
-    ("चुटकुला", "joke"),
-    ("जोक", "joke"),
-    ("गूगल", "google"),
-    ("यूट्यूब", "youtube"),
-    ("क्रोम", "chrome"),
-    ("नोटपैड", "notepad"),
-    ("कैलकुलेटर", "calculator"),
-    ("फोल्डर", "folder"),
-    ("टाइप करो", "type"),
-    ("लिखो", "type"),
-    ("सर्च करो", "search"),
-    ("खोजो", "search"),
-    ("ढूंढो", "search"),
-)
-
-
-def normalize_bilingual(text: str) -> str:
-    """Normalize Devanagari Hindi words into unified English/Hinglish intent keywords."""
-    out = text.strip()
-    for src, dst in _HINDI_REPLACEMENTS:
-        out = out.replace(src, dst)
-    return re.sub(r"\s+", " ", out).strip()
-
-
 class VoiceAssistant:
     """Bilingual (English + Hindi/Hinglish) Wake/Sleep voice & agentic command router."""
 
@@ -329,12 +290,13 @@ class VoiceAssistant:
         self.interlock = interlock
         self.blackbox = blackbox
         self.on_mission_command = on_mission_command
+        self.trainer = VoiceTrainer()
 
         self.tts = TTSEngine(
             enabled=config.tts_enabled,
             dry_run=config.dry_run,
             engine_pref=getattr(config, "tts_engine", "auto"),
-            neural_voice=getattr(config, "tts_neural_voice", "en-IN-PrabhatNeural"),
+            neural_voice=getattr(config, "tts_neural_voice", "en-GB-RyanNeural"),
             airgap_mode=bool(getattr(config, "airgap_mode", False)),
             on_log=on_log,
         )
@@ -519,16 +481,16 @@ class VoiceAssistant:
             return
 
         with mic as source:
-            recognizer.pause_threshold = 0.6
+            recognizer.pause_threshold = 0.55
             try:
-                recognizer.adjust_for_ambient_noise(source, duration=0.5)
+                recognizer.adjust_for_ambient_noise(source, duration=0.4)
             except Exception:
                 pass
-            recognizer.energy_threshold = max(70.0, min(float(recognizer.energy_threshold), 220.0))
+            recognizer.energy_threshold = max(55.0, min(float(recognizer.energy_threshold), 190.0))
 
             while not self._stop_event.is_set():
                 try:
-                    audio = recognizer.listen(source, timeout=1.5, phrase_time_limit=7.0)
+                    audio = recognizer.listen(source, timeout=1.5, phrase_time_limit=8.0)
                 except sr.WaitTimeoutError:
                     continue
                 except Exception:
@@ -598,19 +560,42 @@ class VoiceAssistant:
 
         lang_pref = (getattr(self.config, "voice_language", "auto") or "auto").strip()
         langs = ("en-IN", "hi-IN") if lang_pref.lower() == "auto" else (lang_pref,)
-        for lang in langs:
+        if len(langs) == 1:
             try:
-                text = recognizer.recognize_google(audio, language=lang).strip()
-                if text:
-                    return text
+                return recognizer.recognize_google(audio, language=langs[0]).strip()
             except Exception as exc:
-                err_name = type(exc).__name__
-                if err_name == "RequestError":
+                if type(exc).__name__ == "RequestError":
                     self._log(f"Speech API error: {exc}")
-                    return ""
-                # UnknownValueError: fall through to next language in auto mode
-                continue
-        return ""
+                return ""
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _recognize_one(lang_code: str) -> List[Tuple[str, float]]:
+            out: List[Tuple[str, float]] = []
+            try:
+                raw = recognizer.recognize_google(audio, language=lang_code, show_all=True)
+                if isinstance(raw, dict) and isinstance(raw.get("alternative"), list):
+                    for alt in raw["alternative"][:3]:
+                        txt = str(alt.get("transcript", "")).strip()
+                        conf = float(alt.get("confidence", 0.68))
+                        if txt:
+                            out.append((txt, conf))
+                elif isinstance(raw, str) and raw.strip():
+                    out.append((raw.strip(), 0.72))
+            except Exception as exc:
+                if type(exc).__name__ == "RequestError":
+                    self._log(f"Speech API error: {exc}")
+            return out
+
+        candidates: List[Tuple[str, float]] = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(_recognize_one, lc) for lc in langs]
+            for fut in futs:
+                try:
+                    candidates.extend(fut.result(timeout=8.0))
+                except Exception:
+                    pass
+        return pick_best_transcript(candidates)
 
     @staticmethod
     def _is_wake_command(low: str) -> bool:
@@ -724,6 +709,35 @@ class VoiceAssistant:
         if act == "analyze_screen":
             shot = self.engine.screenshot.capture(filename_prefix="jarvis_vision")
             return self.ai.analyze_image(shot, arg or "Describe what is on this screen.")
+        if act == "organize_desktop":
+            return self.engine.file_manager.organize_folder(Path.home() / "Desktop", dry_run=self.config.dry_run)
+        if act == "rollback_organize":
+            return self.engine.file_manager.rollback_last_organize()
+        if act == "mission_control":
+            self.engine.set_mode(InteractionMode.MISSION)
+            if self.on_open_mission is not None:
+                self.on_open_mission()
+            return "Switched to 3D Spacecraft Mission Control mode."
+        if act == "mission_hold" and self.on_mission_command is not None:
+            return self.on_mission_command("WAYPOINT_HOLD")
+        if act == "coding_mode":
+            return self.run_macro("coding")
+        if act == "scroll_up":
+            self.engine.mouse.scroll(320)
+            return "Scrolled up."
+        if act == "scroll_down":
+            self.engine.mouse.scroll(-320)
+            return "Scrolled down."
+        if act == "copy":
+            return self.engine.file_manager.copy()
+        if act == "paste":
+            return self.engine.file_manager.paste()
+        if act == "undo":
+            return self.engine.file_manager.undo()
+        if act == "redo":
+            return self.engine.file_manager.redo()
+        if act == "switch_window":
+            return self.engine.launcher.task_switch()
         return None
 
     def run_macro(self, macro_name: str) -> str:
@@ -761,12 +775,32 @@ class VoiceAssistant:
                 return gate_msg
         return None
 
-    def execute_command(self, command: str, speak_response: bool = True) -> str:
+    def execute_command(self, command: str, speak_response: bool = True, _from_trainer: bool = False) -> str:
         """Route a bilingual command (English, Hindi, Hinglish) to tools or the AI agent."""
         raw_cmd = command.strip()
         cmd = normalize_bilingual(raw_cmd)
         low = cmd.lower()
+        core = strip_hinglish_fillers(cmd).lower()
         response: Optional[str] = None
+
+        # 0. Voice Phrase Training ("train <phrase> to <command>" / "seekho <phrase> -> <command>")
+        if not _from_trainer and (
+            m_tr := re.match(
+                r"^(?:train|learn|seekho|sikho)\s+(?:jab\s+main\s+bolu\s+)?(.+?)\s*(?:->|to|then|tab|karo\s+to)\s+(.+)$",
+                cmd,
+                flags=re.IGNORECASE,
+            )
+        ):
+            response = self.trainer.train(m_tr.group(1), m_tr.group(2))
+            self._log(f"JARVIS: {response}")
+            if speak_response:
+                self.tts.speak(response)
+            return response
+
+        if not _from_trainer:
+            learned_cmd = self.trainer.match(raw_cmd)
+            if learned_cmd:
+                return self.execute_command(learned_cmd, speak_response=speak_response, _from_trainer=True)
 
         # 1. Wake / Sleep / Shutdown controls
         if self._is_wake_command(low):
@@ -904,16 +938,30 @@ class VoiceAssistant:
             q = re.sub(r"\s+", " ", q).strip()
             response = self.engine.launcher.search_google(q)
 
-        # 9. Open selected item OR named app/folder (both "open chrome" and "chrome open")
-        elif low in ("open this", "open selected", "open it", "open file", "open folder"):
+        # 9. Open selected item OR named app/folder (handles "bhai notepad open", "open chrome", fuzzy apps)
+        elif low in ("open this", "open selected", "open it", "open file", "open folder") or core in ("open this", "open selected", "open it"):
             self.engine.mouse.press_key("enter")
             response = "Opened selected item."
-        elif low.startswith("open ") or low.startswith("launch "):
-            target = re.sub(r"^(open|launch)\s+", "", cmd, flags=re.IGNORECASE).strip()
-            target = re.sub(r"\s+(karo|kar do|please)$", "", target, flags=re.IGNORECASE).strip()
-            response = self.engine.launcher.open_app(target)
-        elif m := re.match(r"^([a-zA-Z0-9 _\.-]+?)\s+open(?:\s+karo|\s+kar do)?$", low):
-            response = self.engine.launcher.open_app(m.group(1).strip())
+        elif m := re.match(r"^(?:open|launch)\s+(.+?)(?:\s+(?:karo|kar do|kar de|please))?$", core, flags=re.IGNORECASE):
+            resolved = resolve_app_fuzzy(m.group(1).strip(), list(self.config.apps.keys()))
+            response = self.engine.launcher.open_app(resolved)
+        elif m := re.match(r"^([a-zA-Z0-9 _\.-]+?)\s+open(?:\s+(?:karo|kar do|kar de))?$", core, flags=re.IGNORECASE):
+            resolved = resolve_app_fuzzy(m.group(1).strip(), list(self.config.apps.keys()))
+            response = self.engine.launcher.open_app(resolved)
+
+        # 9b. Natural Hinglish Scroll, Close Window & Browser Tab controls
+        elif any(k in low for k in ("scroll up", "upar scroll", "upar jao", "page upar")):
+            self.engine.mouse.scroll(320)
+            response = "Scrolled up."
+        elif any(k in low for k in ("scroll down", "neeche scroll", "neeche jao", "page neeche")):
+            self.engine.mouse.scroll(-320)
+            response = "Scrolled down."
+        elif any(k in low for k in ("close window", "window band", "close this app", "is app ko band")):
+            self.engine.mouse.send_hotkey("alt", "f4")
+            response = "Closed active window."
+        elif any(k in low for k in ("new tab", "naya tab")):
+            self.engine.mouse.send_hotkey("ctrl", "t")
+            response = "Opened new browser tab."
 
         # 10. Screenshot, Clipboard, File Ops & Merge
         elif "screenshot" in low or "take a picture" in low:

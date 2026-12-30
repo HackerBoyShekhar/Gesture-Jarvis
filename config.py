@@ -104,7 +104,7 @@ class AppConfig:
     voice_enabled: bool = True
     tts_enabled: bool = True
     tts_engine: str = "auto"  # "auto" | "edge" | "winrt" | "pyttsx3"
-    tts_neural_voice: str = "en-IN-PrabhatNeural"
+    tts_neural_voice: str = "en-GB-RyanNeural"
     wake_word: str = "jarvis"
     wake_window_seconds: float = 10.0
     voice_engine: str = "auto"  # "auto" | "google" | "whisper"

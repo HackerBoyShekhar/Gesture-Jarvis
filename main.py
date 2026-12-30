@@ -345,7 +345,8 @@ class GestureJarvisApp:
         self.cmd_entry.bind("<Return>", lambda _e: self.submit_text_command())
 
         self._make_btn(input_row, "Send", self.submit_text_command, accent=True).pack(side=tk.LEFT, padx=(0, 4))
-        self._make_btn(input_row, "PDF", self.summarize_pdf_dialog).pack(side=tk.LEFT)
+        self._make_btn(input_row, "PDF", self.summarize_pdf_dialog).pack(side=tk.LEFT, padx=(0, 4))
+        self._make_btn(input_row, "Train Voice", self.open_voice_trainer_dialog).pack(side=tk.LEFT)
 
         lang_row = tk.Frame(ai_card, bg=BG_CARD)
         lang_row.pack(fill=tk.X, padx=8, pady=(0, 4))
@@ -784,6 +785,103 @@ class GestureJarvisApp:
         self._make_btn(btn_row, "Close", win.destroy).pack(side=tk.RIGHT)
         _refresh_list()
 
+    def open_voice_trainer_dialog(self) -> None:
+        """Open Custom Voice & Hinglish Phrase Trainer + Voice Persona selector."""
+        win = tk.Toplevel(self.root)
+        win.title("JARVIS // Voice NLU & Persona Trainer")
+        win.configure(bg=BG_DARK)
+        win.geometry("620x520")
+        win.transient(self.root)
+
+        card = tk.Frame(win, bg=BG_PANEL, padx=16, pady=14)
+        card.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+
+        tk.Label(
+            card,
+            text="Teach JARVIS your personal Hindi/Hinglish phrases & pick Neural Voice persona.",
+            bg=BG_PANEL,
+            fg=ACCENT,
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        # Voice Persona quick bar
+        persona_row = tk.Frame(card, bg="#091321", padx=8, pady=6)
+        persona_row.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(persona_row, text="Voice:", bg="#091321", fg=TEXT_MUTED, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        var_voice_info = tk.StringVar(value=f"Active Voice: {self.config.tts_neural_voice}")
+
+        def _set_voice(v_id: str) -> None:
+            self.config.tts_neural_voice = v_id
+            self.voice.tts.neural_voice = v_id
+            self.config.save()
+            var_voice_info.set(f"Active Voice: {v_id} (Testing...)")
+            self.voice.execute_command("hello", speak_response=True)
+
+        for lbl, vid in (
+            ("JARVIS UK", "en-GB-RyanNeural"),
+            ("ChatGPT Warm", "en-US-GuyNeural"),
+            ("Indian Clear", "en-IN-NeerjaNeural"),
+            ("Hindi Madhur", "hi-IN-MadhurNeural"),
+        ):
+            self._make_btn(persona_row, lbl, lambda v=vid: _set_voice(v)).pack(side=tk.LEFT, padx=3)
+
+        form = tk.Frame(card, bg=BG_PANEL)
+        form.pack(fill=tk.X)
+        var_phrase = tk.StringVar(value="kaam shuru karo")
+        var_target = tk.StringVar(value="coding mode")
+
+        tk.Label(form, text="When I say (English/Hinglish):", bg=BG_PANEL, fg=TEXT_MAIN, font=("Segoe UI", 9)).grid(row=0, column=0, sticky="w", pady=4)
+        tk.Entry(form, textvariable=var_phrase, bg="#091321", fg=TEXT_MAIN, insertbackground=ACCENT, relief=tk.FLAT).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+        tk.Label(form, text="Execute Action / Command:", bg=BG_PANEL, fg=TEXT_MAIN, font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w", pady=4)
+        tk.Entry(form, textvariable=var_target, bg="#091321", fg=TEXT_MAIN, insertbackground=ACCENT, relief=tk.FLAT).grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
+        form.columnconfigure(1, weight=1)
+
+        tk.Label(card, textvariable=var_voice_info, bg="#091321", fg=TEXT_MAIN, font=("Consolas", 9), anchor="w", padx=8, pady=6).pack(fill=tk.X, pady=8)
+
+        lb = tk.Listbox(card, bg="#060c16", fg="#bfefff", selectbackground=ACCENT_ALT, selectforeground="#04101c", relief=tk.FLAT, font=("Consolas", 9), height=9)
+        lb.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        rule_keys: List[str] = []
+
+        def _refresh() -> None:
+            lb.delete(0, tk.END)
+            rule_keys.clear()
+            for k, v in sorted(self.voice.trainer.rules.items()):
+                rule_keys.append(k)
+                lb.insert(tk.END, f"'{k}'  ==>  {v}")
+
+        def _learn() -> None:
+            p_txt = var_phrase.get().strip()
+            t_txt = var_target.get().strip()
+            if not p_txt or not t_txt:
+                return
+            msg = self.voice.trainer.train(p_txt, t_txt)
+            var_voice_info.set(msg)
+            self.log_message(f"Voice Trainer: {msg}")
+            _refresh()
+
+        def _delete() -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            k = rule_keys[sel[0]]
+            self.voice.trainer.delete(k)
+            var_voice_info.set(f"Deleted rule '{k}'.")
+            _refresh()
+
+        def _test() -> None:
+            p_txt = var_phrase.get().strip()
+            if p_txt:
+                self.voice.execute_command(p_txt, speak_response=True)
+
+        brow = tk.Frame(card, bg=BG_PANEL)
+        brow.pack(fill=tk.X)
+        self._make_btn(brow, "Teach Phrase", _learn, accent=True).pack(side=tk.LEFT, padx=(0, 6))
+        self._make_btn(brow, "Test Phrase", _test).pack(side=tk.LEFT, padx=6)
+        self._make_btn(brow, "Delete Selected", _delete).pack(side=tk.LEFT, padx=6)
+        self._make_btn(brow, "Close", win.destroy).pack(side=tk.RIGHT)
+        _refresh()
+
     def _refresh_mode_buttons(self) -> None:
         active = self.engine.mode
         self.var_mode.set(active.value)
@@ -1041,7 +1139,7 @@ class GestureJarvisApp:
             ("Ollama URL", "ollama_base_url", False),
             ("Ollama Model", "ollama_model", False),
             ("TTS Engine (auto/edge/winrt/pyttsx3)", "tts_engine", False),
-            ("Neural Voice (e.g. en-IN-PrabhatNeural)", "tts_neural_voice", False),
+            ("Neural Voice (en-GB-RyanNeural / en-US-GuyNeural)", "tts_neural_voice", False),
             ("Camera Index (0, 1, 2)", "camera_index", False),
             ("Wake Word", "wake_word", False),
             ("Safety Passphrase (optional)", "critical_passphrase", True),
@@ -1082,7 +1180,7 @@ class GestureJarvisApp:
             self.config.ollama_base_url = str(fields["ollama_base_url"].get()).strip() or "http://localhost:11434"
             self.config.ollama_model = str(fields["ollama_model"].get()).strip() or "llama3.2"
             self.config.tts_engine = str(fields["tts_engine"].get()).strip() or "auto"
-            self.config.tts_neural_voice = str(fields["tts_neural_voice"].get()).strip() or "en-IN-PrabhatNeural"
+            self.config.tts_neural_voice = str(fields["tts_neural_voice"].get()).strip() or "en-GB-RyanNeural"
             try:
                 self.config.camera_index = max(0, int(str(fields["camera_index"].get()).strip()))
             except ValueError:

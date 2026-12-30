@@ -25,12 +25,14 @@ SYSTEM_PROMPT = (
 
 AGENT_SYSTEM_PROMPT = (
     SYSTEM_PROMPT
-    + "\nIf the user wants you to perform a desktop action, reply ONLY with valid JSON: "
+    + "\nIf the user wants you to perform a desktop/system action, reply ONLY with valid JSON: "
     '{"action": "<tool>", "arg": "<argument>", "reply": "<short spoken confirmation>"}.\n'
     "Available tools: open_app, web_search, youtube_play, create_folder, set_volume, "
-    "set_brightness, screenshot, merge_folders, type_text, system_status, lock_screen, "
-    "minimize_all, play_pause, next_track, previous_track, summarize_pdf.\n"
-    "If no tool is needed, just answer conversationally in plain text."
+    "set_brightness, screenshot, merge_folders, organize_desktop, rollback_organize, "
+    "mission_control, mission_hold, run_macro, type_text, scroll_up, scroll_down, "
+    "copy, paste, undo, redo, system_status, lock_screen, minimize_all, switch_window, "
+    "play_pause, next_track, previous_track, summarize_pdf, analyze_screen.\n"
+    "If no tool is needed, just answer conversationally in clear, friendly plain text."
 )
 
 _SAFE_OPS = {
@@ -238,12 +240,41 @@ class AIAssistant:
 
     @staticmethod
     def _web_answer(query: str) -> Optional[str]:
-        """Try DuckDuckGo instant/web search snippets for live factual answers."""
+        """Try Wikipedia REST summary + DuckDuckGo search snippets for free intelligent answers."""
+        from urllib.parse import quote
+        from voice_nlu import clean_search_topic
+
+        topic = clean_search_topic(query)
+
+        # 1. Clean Wikipedia REST summary API (great for explanations, facts, science, people)
+        for cand in (topic, topic.title()):
+            if not cand:
+                continue
+            try:
+                url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(cand.replace(' ', '_'))}"
+                resp = requests.get(
+                    url,
+                    headers={"User-Agent": "GestureJARVIS/1.0"},
+                    timeout=3.5,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get("type") != "disambiguation":
+                        extract = str(data.get("extract", "")).strip()
+                        if extract:
+                            sents = re.split(r"(?<=[.!?])\s+", extract)
+                            short = " ".join(sents[:2]).strip()
+                            if short:
+                                return short[:420]
+            except Exception:
+                pass
+
+        # 2. DuckDuckGo instant/web search fallback
         try:
             from duckduckgo_search import DDGS  # type: ignore
 
             with DDGS() as ddgs:
-                results = list(ddgs.text(query, max_results=2))
+                results = list(ddgs.text(topic or query, max_results=2))
             if not results:
                 return None
             snippets = [r.get("body", "").strip() for r in results if r.get("body")]
@@ -252,7 +283,7 @@ class AIAssistant:
             combined = " ".join(snippets)
             sentences = re.split(r"(?<=[.!?])\s+", combined)
             answer = " ".join(sentences[:2]).strip()
-            return answer[:360] if answer else snippets[0][:280]
+            return answer[:380] if answer else snippets[0][:280]
         except Exception:
             return None
 
@@ -295,8 +326,8 @@ class AIAssistant:
         if error_note:
             if "429" in error_note:
                 return (
-                    "OpenAI quota limit reached (429), aur internet search result bhi nahi mila. "
-                    "Aap Gemini key / Ollama add kar sakte hain, ya mujhse koi bhi desktop, folder, YouTube, ya system command karwa sakte hain."
+                    "OpenAI API credits khatam hain (429). Settings mein free Gemini API key daalein ya local Ollama chalayein — "
+                    "abhi main aapke desktop, voice, aur math/offline commands chalane ke liye ready hoon."
                 )
             return f"AI backend error ({error_note}). Desktop aur voice commands active hain."
 
