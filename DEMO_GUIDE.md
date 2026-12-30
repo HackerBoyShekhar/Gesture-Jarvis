@@ -33,10 +33,10 @@ Use this guide when presenting **GestureJARVIS** in hackathons, college vivas, o
 2. Hold **both open palms apart** (`CLAP TO MERGE` energy beam appears) -> **bring hands together**.
 3. Show **Organize Desk** (categorizes loose files safely while logging to `assets/audit_journal.json`) followed by **Rollback Org** to restore everything cleanly in 1 click.
 
-### Scene 4: Aerospace Showstoppers — Gesture Studio & 3D Spacecraft Twin (45s)
+### Scene 4: Aerospace & Defense Showstoppers — 3D Twin, MAVLink/HIL & Tactical Security (55s)
 1. Open **Gesture Studio** -> hold a custom pose for **30 frames** -> bind it to `"mission control"` -> click **Train & Save Model** (`<1s`).
-2. Trigger your custom pose -> JARVIS switches to `MISSION` mode and opens the **3D Spacecraft Digital Twin**.
-3. Rotate the wireframe CubeSat touchlessly with 1 hand, use **Two-Hand Pinch-to-Zoom** to zoom in/out on its solar arrays, show **Pinky Clutch** to lock the viewing angle, and hold **Open Palm (`0.5s`)** to reset attitude.
+2. Trigger your custom pose -> JARVIS opens **3D Mission Twin**. Click **HIL Sim** (or stream live MAVLink/JSON telemetry over UDP `:14550`) to show live Pitch/Yaw/Roll, Altitude, Battery, and RSSI — then use **2 Fingers (`0.6s`)** for `WAYPOINT_HOLD`, **Thumb+Pinky (`0.7s`)** for `RTL`, **Two-Hand Pinch-to-Zoom**, and **Open Palm (`0.5s`)** to reset.
+3. Toggle **Night-Ops CLAHE** and **Glove Mode** from the bottom Tactical Bar, then open **Security & Blackbox** to enroll your **Operator Biometric Hand**, toggle **Two-Key Interlock** (requires Tactical Arm Salute `🤟` + voice confirmation) & **Air-Gap Mode**, and click **Verify SHA-256 Chain** (`INTACT`)!
 
 ### Scene 5: Safety Passphrase & Sleep (20s)
 1. Show how `Safety Passphrase` in Settings protects high-impact commands (`delete`, `lock screen`, `organize`).
@@ -65,4 +65,7 @@ Use this guide when presenting **GestureJARVIS** in hackathons, college vivas, o
   **A:** `custom_gestures.py` extracts a 68-dimensional wrist-relative, `hand_scale`-normalized 3D landmark + finger-state feature vector, trains an on-device distance-weighted `KNeighborsClassifier`, and enforces an open-set Euclidean centroid distance guard so everyday hand motion never triggers false positives.
 
 - **Q: How does the 3D Spacecraft Digital Twin render cleanly with zero external 3D engine?**  
-  **A:** `mission_hud.py` runs a pure-NumPy perspective rotation matrix (`Rx`/`Ry`/`Rz`) over a CubeSat wireframe geometry with solar wings and high-gain dish onto a live Tkinter Canvas, driven touchlessly by `InteractionMode.MISSION` and Two-Hand Pinch-to-Zoom (`Ctrl + Wheel` outside Mission mode).
+  **A:** `mission_hud.py` runs a pure-NumPy perspective rotation matrix (`Rx`/`Ry`/`Rz`) over a CubeSat wireframe geometry with solar wings and high-gain dish onto a live Tkinter Canvas, driven touchlessly by `InteractionMode.MISSION`, Two-Hand Pinch-to-Zoom, or live MAVLink v1/v2 (`ATTITUDE`/`SYS_STATUS`) and JSON UDP telemetry via `telemetry_bridge.py`.
+
+- **Q: How are unauthorized operators, tampering, and accidental critical actions prevented?**  
+  **A:** `mission_security.py` provides a 10-dim pose-invariant palm/phalanx `OperatorBiometricAuth`, a single-use `4.0s` `TwoKeyInterlock` (requiring physical Tactical Arm Salute + confirmation), a `critical_passphrase` gate, and a SHA-256 hash-chained `BlackboxRecorder` (`assets/mission_blackbox.jsonl`) whose integrity can be audited entry-by-entry.

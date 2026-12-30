@@ -46,6 +46,7 @@ Control your Windows desktop hands-free using animated JARVIS HUD hand gestures,
 | Closed Fist (hold 2.0s) | Lock Screen (guarded if Safety Passphrase is set) |
 | Two open palms brought together (`👏`) | Merge 2 selected/picked folders into one |
 | Two-Hand Pinch & Spread / Squeeze | Pinch-to-Zoom (`Ctrl + Wheel`, or 3D Zoom in `MISSION` mode) |
+| Thumb + Index + Pinky Salute (0.45s) | Tactical Arm Salute (`Two-Key` Interlock arm for 4.0s) |
 | Personal ML Custom Poses *(Gesture Studio)* | Train & trigger your own custom hand poses on-device (`<1s` KNN) |
 
 ### Dedicated Modes (HUD Buttons, Voice, or Left-Hand Modifier)
@@ -59,7 +60,13 @@ Control your Windows desktop hands-free using animated JARVIS HUD hand gestures,
 ## Personal ML Gesture Studio & Reversible Workspace
 - **Gesture Studio** *(Header button)*: Capture 30 live hand frames of any custom pose (`SALUTE`, `STAR_TREK`, etc.), bind it to a voice/agent command, app launch, hotkey, or mode switch, and train an on-device `scikit-learn` KNN classifier with open-set centroid rejection in `<1s`.
 - **Reversible Desktop Organizer**: Say `"Organize desktop"` (or Downloads / Documents) or click **Organize Desk** to categorize loose files into `PDFs/`, `Images/`, `Documents/`, `Code/`, `Archives/`, and `Media/` (leaving `.lnk`/`.exe`/`.ini` untouched), logged to `assets/audit_journal.json`. Say `"Rollback organize"` or click **Rollback Org** to restore every moved file back to its exact path.
-- **Safety Passphrase Guard**: Set `Safety Passphrase` in **Settings** (`critical_passphrase`) to lock high-impact actions (`delete`, `lock screen`, `organize`) behind passphrase confirmation.
+- **Safety Passphrase Guard**: Set `Safety Passphrase` in **Settings** (`critical_passphrase`) to lock high-impact actions (`delete`, `lock screen`, `organize`, `RTL`) behind passphrase confirmation.
+- **Tactical & Defense Edition (`Security & Blackbox` Header Button)**:
+  - **Air-Gap Mode**: Blocks all cloud AI, DuckDuckGo web search, Microsoft Edge TTS, and Google Speech recognition — forcing local offline Whisper/Vosk STT (when installed), offline WinRT TTS, and local Ollama/offline reasoning.
+  - **Operator Biometric Hand Lock**: Enrolls an operator's 10-dim pose-invariant palm/proximal bone ratios (`models/operator_bio.json`) to block unauthorized hands.
+  - **Two-Key Safety Interlock**: Requires physical Tactical Arm Salute (`thumb + index + pinky` hold `0.45s`) within `4s` before high-impact delete, lock, organize, or RTL actions execute.
+  - **Night-Ops CLAHE + Glove Mode**: Adaptive LAB CLAHE + gamma enhancement for dark/glared rooms and 15-frame Glove Pinch Calibration (`thumb_index_ratio` adaptation).
+  - **SHA-256 Blackbox & MAVLink/UDP Telemetry**: Tamper-evident hash-chained flight recorder (`assets/mission_blackbox.jsonl`) with one-click chain verification, `p50`/`p95` latency stats, built-in HIL spacecraft simulator, and live UDP (`:14550`) MAVLink v1/v2 `ATTITUDE`/`SYS_STATUS`/`GLOBAL_POSITION_INT` + JSON telemetry inside **3D Mission Twin**.
 - **Pipeline Telemetry**: Header bar and camera HUD display live MediaPipe per-frame inference latency (`ms`).
 
 ## Bilingual Voice & Agentic AI Commands (English + Hindi/Hinglish)

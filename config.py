@@ -82,6 +82,16 @@ class AppConfig:
     enable_mini_hud: bool = True
     critical_passphrase: str = ""  # Optional voice guard for delete/lock/organize
 
+    # Tactical / Aerospace Defense & Vision Enhancements
+    airgap_mode: bool = False
+    night_vision_enabled: bool = False
+    night_vision_gamma: float = 1.45
+    glove_mode: bool = False
+    glove_pinch_ratio: float = 0.44
+    biometric_lock_enabled: bool = False
+    two_key_interlock_enabled: bool = False
+    telemetry_udp_port: int = 14550
+
     # Two-hand Merge Folders gesture
     enable_merge_gesture: bool = True
     merge_start_distance: float = 0.28

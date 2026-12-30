@@ -778,5 +778,213 @@ class TestAerospaceUpgrades(unittest.TestCase):
             voice.shutdown()
 
 
+class TestDefenseGradeSuite(unittest.TestCase):
+    def test_blackbox_sha256_chain_and_tamper_detection(self) -> None:
+        from mission_security import BlackboxRecorder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "mission_blackbox.jsonl"
+            bb = BlackboxRecorder(log_path=log_file)
+            bb.record("GESTURE", mode="MOUSE", gesture="LEFT_CLICK", infer_ms=11.4, detail="Click target")
+            bb.record("VOICE", mode="MISSION", gesture="VOICE_CMD", infer_ms=9.2, detail="mission control")
+            bb.record("SECURITY", mode="MISSION", gesture="TWO_KEY_ARMED", infer_ms=14.8, detail="Armed 4s")
+
+            ok, total, msg = bb.verify_chain()
+            self.assertTrue(ok, msg)
+            self.assertEqual(total, 3)
+
+            stats = bb.stats()
+            self.assertEqual(stats["samples"], 3.0)
+            self.assertGreater(stats["p95_ms"], 10.0)
+
+            # Tamper entry 1 and verify SHA-256 chain detects it
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            lines[1] = lines[1].replace("mission control", "tampered cmd")
+            log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            ok_bad, seq_bad, err_msg = bb.verify_chain()
+            self.assertFalse(ok_bad)
+            self.assertEqual(seq_bad, 1)
+            self.assertIn("tamper", err_msg.lower())
+
+    def test_biometric_hand_auth_and_engine_block(self) -> None:
+        from mission_security import BlackboxRecorder, OperatorBiometricAuth
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bio_path = Path(tmp) / "operator_bio.json"
+            bb = BlackboxRecorder(log_path=Path(tmp) / "bb.jsonl")
+            auth = OperatorBiometricAuth(profile_path=bio_path)
+
+            op_cursor = make_hand((0, 1, 0, 0, 0))
+            op_spread = make_hand((1, 0, 1, 1, 1))
+            auth.enroll([op_cursor])
+            self.assertTrue(auth.is_enrolled)
+
+            ok_same, dist_same = auth.verify(op_spread)
+            self.assertTrue(ok_same, f"Same hand failed biometric check (dist={dist_same})")
+
+            outsider = make_hand((0, 1, 0, 0, 0))
+            lms = list(outsider.landmarks)
+            lms[INDEX_MCP] = (lms[INDEX_MCP][0] - 0.14, lms[INDEX_MCP][1] + 0.05, 0.0)
+            lms[PINKY_MCP] = (lms[PINKY_MCP][0] + 0.16, lms[PINKY_MCP][1] - 0.04, 0.0)
+            lms[MIDDLE_PIP] = (lms[MIDDLE_PIP][0], lms[MIDDLE_PIP][1] - 0.12, 0.0)
+            outsider.landmarks = lms
+            ok_out, dist_out = auth.verify(outsider)
+            self.assertFalse(ok_out, f"Outsider should fail biometric check (dist={dist_out})")
+
+            cfg = AppConfig(dry_run=True, biometric_lock_enabled=True)
+            engine = GestureEngine(config=cfg, biometric_auth=auth, blackbox=bb)
+            res = engine.process_hands([outsider], now=1.0)
+            self.assertEqual(res.gesture_name, "BIO_AUTH_DENIED")
+            self.assertTrue(any(e["gesture"] == "BIO_AUTH_DENIED" for e in bb.tail(5)))
+
+    def test_two_key_interlock_gesture_arm_and_voice_consume(self) -> None:
+        import time as _t
+        from mission_security import BlackboxRecorder, TwoKeyInterlock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            interlock = TwoKeyInterlock(window_seconds=4.0)
+            # Synthetic clock expiry unit check
+            interlock.arm(now=10.0)
+            self.assertTrue(interlock.is_armed(now=13.5))
+            self.assertFalse(interlock.is_armed(now=14.5))
+            interlock.disarm()
+
+            bb = BlackboxRecorder(log_path=Path(tmp) / "bb.jsonl")
+            cfg = AppConfig(dry_run=True, tts_enabled=False, two_key_interlock_enabled=True)
+            engine = GestureEngine(config=cfg, interlock=interlock, blackbox=bb)
+            ai = AIAssistant(cfg)
+            voice = VoiceAssistant(cfg, engine, ai, interlock=interlock, blackbox=bb)
+            try:
+                blocked = voice.execute_command("delete file", speak_response=False)
+                self.assertIn("Two-Key Interlock", blocked)
+
+                # Hold Tactical Arm Salute (thumb + index + pinky) >= 0.45s
+                t_now = _t.monotonic()
+                engine.process_hands([make_hand((1, 1, 0, 0, 1))], now=t_now)
+                armed_res = engine.process_hands([make_hand((1, 1, 0, 0, 1))], now=t_now + 0.55)
+                self.assertEqual(armed_res.gesture_name, "TWO_KEY_ARMED")
+                self.assertTrue(interlock.is_armed())
+
+                # Voice command within window succeeds & consumes single-use arm
+                allowed = voice.execute_command("delete file", speak_response=False)
+                self.assertNotIn("Two-Key Interlock", allowed)
+                self.assertFalse(interlock.is_armed())
+
+                # Second call without re-arming is blocked again
+                reblocked = voice.execute_command("delete file", speak_response=False)
+                self.assertIn("Two-Key Interlock", reblocked)
+            finally:
+                voice.shutdown()
+
+    def test_airgap_mode_blocks_cloud_ai_tts_and_google_stt(self) -> None:
+        cfg = AppConfig(
+            dry_run=True,
+            airgap_mode=True,
+            gemini_api_key="AIzaFakeKey",
+            openai_api_key="sk-fake",
+            ai_provider="gemini",
+            tts_engine="edge",
+            voice_engine="google",
+        )
+        ai = AIAssistant(cfg)
+        self.assertIn(ai.active_provider(), ("ollama", "offline"))
+        reply = ai.ask("Who won the orbital championship 2099?")
+        self.assertIn("offline", reply.lower())
+
+        engine = GestureEngine(config=cfg)
+        voice = VoiceAssistant(cfg, engine, ai)
+        try:
+            self.assertTrue(voice.tts.airgap_mode)
+            self.assertEqual(voice._transcribe(None, None), "")
+        finally:
+            voice.shutdown()
+
+    def test_night_vision_clahe_and_glove_pinch_mode(self) -> None:
+        from hand_tracking import calibrate_glove_pinch, preprocess_night_vision
+
+        dark = np.full((120, 120, 3), 14, dtype=np.uint8)
+        dark[40:80, 40:80] = 24
+        enhanced = preprocess_night_vision(dark, gamma=1.5)
+        self.assertEqual(enhanced.shape, dark.shape)
+        self.assertEqual(enhanced.dtype, np.uint8)
+        self.assertGreater(float(np.mean(enhanced)), float(np.mean(dark)) * 2.0)
+
+        thresh = calibrate_glove_pinch([make_hand(thumb_index_ratio=0.36)])
+        self.assertAlmostEqual(thresh, 0.46, places=2)
+
+        cfg = AppConfig(dry_run=True, glove_mode=True, glove_pinch_ratio=0.45)
+        engine = GestureEngine(config=cfg)
+        engine.process_hands([make_hand((0, 1, 0, 0, 0), thumb_index_ratio=0.41)], now=1.0)
+        res_click = engine.process_hands([make_hand((0, 1, 0, 0, 0), thumb_index_ratio=0.70)], now=1.15)
+        self.assertEqual(res_click.gesture_name, "LEFT_CLICK")
+
+    def test_mavlink_udp_telemetry_and_mission_uplinks(self) -> None:
+        import math
+        import socket
+        import struct
+        from telemetry_bridge import TelemetryBridge, parse_telemetry_packet
+
+        # Construct binary MAVLink v1 ATTITUDE packet (msgid = 30)
+        payload = struct.pack("<Iffffff", 1000, 0.25, 0.40, 1.50, 0.0, 0.0, 0.0)
+        mav_pkt = bytes([0xFE, len(payload), 0, 1, 1, 30]) + payload + bytes([0x00, 0x00])
+        parsed = parse_telemetry_packet(mav_pkt)
+        self.assertIsNotNone(parsed)
+        self.assertAlmostEqual(parsed["pitch_deg"], math.degrees(0.40), places=2)
+        self.assertAlmostEqual(parsed["roll_deg"], math.degrees(0.25), places=2)
+
+        bridge = TelemetryBridge()
+        test_port = 14655
+        started = bridge.start_udp(port=test_port)
+        try:
+            self.assertTrue(started)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.sendto(b'{"pitch": 27.5, "yaw": 120.0, "alt": 512.0, "battery": 88.0}', ("127.0.0.1", test_port))
+            finally:
+                sock.close()
+            # Wait briefly for UDP thread
+            import time as _t
+            for _ in range(25):
+                if bridge.get_state().packets_rx >= 1:
+                    break
+                _t.sleep(0.02)
+            st = bridge.get_state()
+            self.assertGreaterEqual(st.packets_rx, 1)
+            self.assertAlmostEqual(st.pitch_deg, 27.5, places=1)
+            self.assertAlmostEqual(st.altitude_m, 512.0, places=1)
+
+            cfg = AppConfig(dry_run=True)
+            engine = GestureEngine(config=cfg, on_mission_command=lambda c: bridge.send_command(c))
+            engine.set_mode(InteractionMode.MISSION)
+            engine.process_hands([make_hand((0, 1, 1, 0, 0))], now=1.0)
+            hold_res = engine.process_hands([make_hand((0, 1, 1, 0, 0))], now=1.7)
+            self.assertEqual(hold_res.gesture_name, "MISSION_HOLD")
+            self.assertEqual(bridge.get_state().flight_mode, "WAYPOINT_HOLD")
+        finally:
+            bridge.stop()
+
+    def test_throughput_and_false_positive_benchmark(self) -> None:
+        import time as _t
+
+        cfg = AppConfig(dry_run=True)
+        engine = GestureEngine(config=cfg)
+        false_actions = 0
+        t0 = _t.perf_counter()
+        t_sim = 10.0
+        for i in range(1000):
+            ratio = 0.62 + 0.08 * np.sin(i * 0.25)
+            px = 0.5 + 0.08 * np.sin(i * 0.07)
+            py = 0.5 + 0.08 * np.cos(i * 0.05)
+            r = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(float(px), float(py)), thumb_index_ratio=float(ratio))], now=t_sim)
+            t_sim += 0.03
+            if r.action_triggered:
+                false_actions += 1
+        elapsed_ms = (_t.perf_counter() - t0) * 1000.0
+        mean_ms = elapsed_ms / 1000.0
+        self.assertEqual(false_actions, 0)
+        self.assertLess(mean_ms, 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -205,8 +205,15 @@ class AIAssistant:
             self.history = self.history[-16:]
 
     def active_provider(self) -> str:
-        """Resolve which AI backend will handle requests."""
+        """Resolve which AI backend will handle requests (enforces strict Air-Gap isolation)."""
+        airgap = bool(getattr(self.config, "airgap_mode", False))
         pref = (self.config.ai_provider or "auto").lower()
+        if airgap:
+            if pref == "offline":
+                return "offline"
+            if self._is_ollama_available():
+                return "ollama"
+            return "offline"
         if pref in ("openai", "gemini", "ollama", "offline"):
             return pref
         if self.config.gemini_api_key:
@@ -219,7 +226,12 @@ class AIAssistant:
 
     def _is_ollama_available(self) -> bool:
         try:
-            resp = requests.get(f"{self.config.ollama_base_url.rstrip('/')}/api/tags", timeout=0.6)
+            url = self.config.ollama_base_url.rstrip("/")
+            if getattr(self.config, "airgap_mode", False) and not any(
+                h in url.lower() for h in ("localhost", "127.0.0.1", "[::1]")
+            ):
+                return False
+            resp = requests.get(f"{url}/api/tags", timeout=0.6)
             return resp.status_code == 200
         except Exception:
             return False
@@ -273,7 +285,8 @@ class AIAssistant:
             self._remember(prompt, reply)
             return reply
 
-        if provider != "offline" or self.config.ai_provider == "auto":
+        airgap = bool(getattr(self.config, "airgap_mode", False))
+        if not airgap and (provider != "offline" or self.config.ai_provider == "auto"):
             web_reply = self._web_answer(prompt)
             if web_reply:
                 self._remember(prompt, web_reply)

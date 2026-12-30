@@ -14,11 +14,13 @@ dist/
 .env
 assets/settings.json
 assets/audit_journal.json
+assets/mission_blackbox.jsonl
 assets/screenshots/*.png
 
 # Large downloaded / personal user model weights
 models/*.task
 models/custom_gestures.*
+models/operator_bio.json
 
 # Antigravity runtime hooks
 .github/modernize/

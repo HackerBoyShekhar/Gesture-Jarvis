@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+import time
 import tkinter as tk
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
+
+from telemetry_bridge import TelemetryBridge
 
 
 def _build_spacecraft_geometry() -> Tuple[np.ndarray, List[Tuple[int, int, str]]]:
@@ -134,15 +137,27 @@ class SpacecraftRenderer:
 
 
 class MissionControlWindow:
-    """Interactive 3D Spacecraft Digital Twin & Telemetry Inspector controlled via hand gestures."""
+    """Interactive 3D Spacecraft Digital Twin & Live MAVLink/UDP Telemetry Inspector."""
 
-    def __init__(self, parent: tk.Misc) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        telemetry: Optional[TelemetryBridge] = None,
+        udp_port: int = 14550,
+        on_command: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self.parent = parent
         self.renderer = SpacecraftRenderer()
+        self.telemetry = telemetry or TelemetryBridge()
+        self.udp_port = udp_port
+        self.on_command = on_command
         self._win: Optional[tk.Toplevel] = None
         self._canvas: Optional[tk.Canvas] = None
         self._lbl_tel: Optional[tk.Label] = None
+        self._btn_sim: Optional[tk.Button] = None
+        self._btn_udp: Optional[tk.Button] = None
         self._auto_spin = True
+        self._last_manual_steer_ts: float = 0.0
 
     @property
     def is_visible(self) -> bool:
@@ -157,14 +172,14 @@ class MissionControlWindow:
         win = tk.Toplevel(self.parent)
         win.title("JARVIS // 3D Spacecraft Digital Twin & Mission Telemetry")
         win.configure(bg="#040914")
-        win.geometry("620x480")
+        win.geometry("700x520")
         win.protocol("WM_DELETE_WINDOW", self.hide)
 
         top = tk.Frame(win, bg="#0a1426", pady=6, padx=12)
         top.pack(fill=tk.X)
         tk.Label(
             top,
-            text="MISSION TELEMETRY // 3D ATTITUDE INSPECTOR",
+            text="MISSION TELEMETRY // 3D ATTITUDE & GCS",
             bg="#0a1426",
             fg="#00e5ff",
             font=("Consolas", 11, "bold"),
@@ -172,14 +187,60 @@ class MissionControlWindow:
 
         tk.Button(
             top,
-            text="Reset Attitude",
+            text="Reset",
             command=self.reset_attitude,
             bg="#152b47",
             fg="#e6f7ff",
             relief=tk.FLAT,
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-        ).pack(side=tk.RIGHT)
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Button(
+            top,
+            text="RTL",
+            command=lambda: self._send_uplink("RTL"),
+            bg="#5c1e28",
+            fg="#ffd6dc",
+            relief=tk.FLAT,
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+        ).pack(side=tk.RIGHT, padx=4)
+
+        tk.Button(
+            top,
+            text="HOLD",
+            command=lambda: self._send_uplink("WAYPOINT_HOLD"),
+            bg="#1c3b57",
+            fg="#e6f7ff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+        ).pack(side=tk.RIGHT, padx=4)
+
+        self._btn_udp = tk.Button(
+            top,
+            text=f"UDP :{self.udp_port}",
+            command=self._toggle_udp,
+            bg="#152b47",
+            fg="#e6f7ff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+        )
+        self._btn_udp.pack(side=tk.RIGHT, padx=4)
+
+        self._btn_sim = tk.Button(
+            top,
+            text="HIL Sim",
+            command=self._toggle_hil_sim,
+            bg="#152b47",
+            fg="#e6f7ff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+        )
+        self._btn_sim.pack(side=tk.RIGHT, padx=4)
 
         canvas = tk.Canvas(win, bg="#03070f", highlightthickness=1, highlightbackground="#123254")
         canvas.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
@@ -197,7 +258,40 @@ class MissionControlWindow:
         self._win = win
         self._canvas = canvas
         self._lbl_tel = lbl_tel
+        self._refresh_link_buttons()
         self._tick()
+
+    def _refresh_link_buttons(self) -> None:
+        if self._btn_sim is not None:
+            on = self.telemetry.is_sim_active
+            self._btn_sim.configure(bg="#00b8d4" if on else "#152b47", fg="#04101c" if on else "#e6f7ff")
+        if self._btn_udp is not None:
+            on = self.telemetry.is_udp_active
+            self._btn_udp.configure(bg="#00e676" if on else "#152b47", fg="#04101c" if on else "#e6f7ff")
+
+    def _toggle_hil_sim(self) -> None:
+        if self.telemetry.is_sim_active:
+            self.telemetry.stop_hil_sim()
+        else:
+            self.telemetry.start_hil_sim()
+            self._auto_spin = False
+        self._refresh_link_buttons()
+
+    def _toggle_udp(self) -> None:
+        if not self.telemetry.is_udp_active:
+            ok = self.telemetry.start_udp(port=self.udp_port)
+            if self.on_command is not None:
+                self.on_command(
+                    f"Telemetry UDP MAVLink/JSON listening on 127.0.0.1:{self.udp_port}"
+                    if ok
+                    else f"UDP port {self.udp_port} busy or unavailable"
+                )
+        self._refresh_link_buttons()
+
+    def _send_uplink(self, cmd: str) -> None:
+        msg = self.telemetry.send_command(cmd)
+        if self.on_command is not None:
+            self.on_command(msg)
 
     def hide(self) -> None:
         if self._win is not None:
@@ -208,13 +302,18 @@ class MissionControlWindow:
             self._win = None
             self._canvas = None
             self._lbl_tel = None
+            self._btn_sim = None
+            self._btn_udp = None
 
     def reset_attitude(self) -> None:
         self.renderer.reset()
-        self._auto_spin = True
+        self.telemetry.send_command("STABILIZED")
+        self._last_manual_steer_ts = 0.0
+        self._auto_spin = not self.telemetry.is_sim_active
 
     def steer_from_hand(self, nx: float, ny: float) -> None:
         self._auto_spin = False
+        self._last_manual_steer_ts = time.monotonic()
         yaw = (nx - 0.5) * 320.0
         pitch = (0.5 - ny) * 140.0
         self.renderer.set_attitude(pitch_deg=pitch, yaw_deg=yaw)
@@ -225,12 +324,17 @@ class MissionControlWindow:
     def _tick(self) -> None:
         if not self.is_visible or self._canvas is None or self._lbl_tel is None:
             return
-        if self._auto_spin:
+        tel = self.telemetry.get_state()
+        now = time.monotonic()
+        live_link = tel.source in ("HIL_SIM", "UDP_LINK")
+        if live_link and (now - self._last_manual_steer_ts) > 1.2:
+            self.renderer.set_attitude(tel.pitch_deg, tel.yaw_deg, tel.roll_deg)
+        elif self._auto_spin and not live_link:
             self.renderer.yaw_deg = (self.renderer.yaw_deg + 1.1) % 360.0
 
         c = self._canvas
-        w = max(c.winfo_width(), 580)
-        h = max(c.winfo_height(), 360)
+        w = max(c.winfo_width(), 640)
+        h = max(c.winfo_height(), 380)
         c.delete("all")
 
         # Orbital radar grid rings
@@ -243,12 +347,27 @@ class MissionControlWindow:
         for x1, y1, x2, y2, col in self.renderer.project(w, h):
             c.create_line(x1, y1, x2, y2, fill=col, width=2)
 
+        # Live aerospace telemetry corner HUD blocks
+        left_hud = (
+            f"CALLSIGN: {tel.callsign}\n"
+            f"LINK SRC: {tel.source} (RX:{tel.packets_rx})\n"
+            f"FLIGHT  : {tel.flight_mode}"
+        )
+        right_hud = (
+            f"ALT : {tel.altitude_m:6.1f} m\n"
+            f"SPD : {tel.speed_mps:6.2f} m/s\n"
+            f"BAT : {tel.battery_pct:5.1f}% | RSSI {tel.rssi_dbm}dBm"
+        )
+        c.create_text(14, 14, anchor="nw", text=left_hud, fill="#00e5ff", font=("Consolas", 9))
+        c.create_text(w - 14, 14, anchor="ne", text=right_hud, fill="#80ffaa", font=("Consolas", 9))
+
         self._lbl_tel.configure(
             text=(
                 f"PITCH: {self.renderer.pitch_deg:+5.1f}°  |  "
                 f"YAW: {self.renderer.yaw_deg:5.1f}°  |  "
+                f"ROLL: {self.renderer.roll_deg:+5.1f}°  |  "
                 f"ZOOM: {self.renderer.zoom:4.2f}x  |  "
-                f"Point=Rotate  2-Pinch=Zoom  Palm=Reset"
+                f"2-Finger=HOLD  Thumb+Pinky=RTL  Palm=Reset"
             )
         )
         self._win.after(33, self._tick)  # type: ignore[union-attr]

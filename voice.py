@@ -26,12 +26,14 @@ class TTSEngine:
         dry_run: bool = False,
         engine_pref: str = "auto",
         neural_voice: str = "en-IN-PrabhatNeural",
+        airgap_mode: bool = False,
         on_log: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.enabled = enabled
         self.dry_run = dry_run
         self.engine_pref = engine_pref
         self.neural_voice = neural_voice
+        self.airgap_mode = airgap_mode
         self.on_log = on_log
         self.is_speaking: bool = False
         self._queue: queue.Queue[Optional[str]] = queue.Queue()
@@ -157,7 +159,7 @@ class TTSEngine:
             if text is None:
                 break
 
-            if self.engine_pref in ("auto", "edge"):
+            if not self.airgap_mode and self.engine_pref in ("auto", "edge"):
                 self.is_speaking = True
                 try:
                     if self._speak_edge_tts(text):
@@ -310,6 +312,9 @@ class VoiceAssistant:
         on_sleep_ui: Optional[Callable[[], None]] = None,
         on_close_app: Optional[Callable[[], None]] = None,
         on_open_mission: Optional[Callable[[], None]] = None,
+        interlock: Optional[object] = None,
+        blackbox: Optional[object] = None,
+        on_mission_command: Optional[Callable[[str], str]] = None,
     ) -> None:
         self.config = config
         self.engine = engine
@@ -321,12 +326,16 @@ class VoiceAssistant:
         self.on_sleep_ui = on_sleep_ui
         self.on_close_app = on_close_app
         self.on_open_mission = on_open_mission
+        self.interlock = interlock
+        self.blackbox = blackbox
+        self.on_mission_command = on_mission_command
 
         self.tts = TTSEngine(
             enabled=config.tts_enabled,
             dry_run=config.dry_run,
             engine_pref=getattr(config, "tts_engine", "auto"),
             neural_voice=getattr(config, "tts_neural_voice", "en-IN-PrabhatNeural"),
+            airgap_mode=bool(getattr(config, "airgap_mode", False)),
             on_log=on_log,
         )
         self._awake_until: float = 0.0
@@ -530,8 +539,11 @@ class VoiceAssistant:
                 self.handle_spoken_phrase(text)
 
     def _transcribe(self, recognizer, audio) -> str:
-        # Optional faster-whisper local recognition
-        if self.config.voice_engine == "whisper":
+        airgap = bool(getattr(self.config, "airgap_mode", False))
+        engine_pref = (getattr(self.config, "voice_engine", "auto") or "auto").lower()
+
+        # 1. Local faster-whisper (works completely offline & in Air-Gap mode)
+        if engine_pref == "whisper" or airgap:
             try:
                 import tempfile
                 from faster_whisper import WhisperModel  # type: ignore
@@ -539,12 +551,47 @@ class VoiceAssistant:
                 with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                     tmp.write(audio.get_wav_data())
                     wav_path = tmp.name
-                model = WhisperModel(self.config.whisper_model, compute_type="int8")
+                model = getattr(self, "_whisper_model", None)
+                if model is None:
+                    model = WhisperModel(self.config.whisper_model, compute_type="int8")
+                    self._whisper_model = model
                 segments, _ = model.transcribe(wav_path)
                 Path(wav_path).unlink(missing_ok=True)
-                return " ".join(seg.text for seg in segments).strip()
+                txt = " ".join(seg.text for seg in segments).strip()
+                if txt:
+                    return txt
             except Exception:
                 pass
+
+        # 2. Local Vosk recognizer if installed + local model present
+        if engine_pref in ("vosk", "offline") or airgap:
+            try:
+                from vosk import KaldiRecognizer, Model  # type: ignore
+                from config import MODELS_DIR
+
+                vosk_dir = MODELS_DIR / "vosk"
+                if vosk_dir.is_dir():
+                    vmodel = getattr(self, "_vosk_model", None)
+                    if vmodel is None:
+                        vmodel = Model(str(vosk_dir))
+                        self._vosk_model = vmodel
+                    rec = KaldiRecognizer(vmodel, 16000)
+                    rec.AcceptWaveform(audio.get_raw_data(convert_rate=16000, convert_width=2))
+                    import json as _json
+
+                    txt = str(_json.loads(rec.FinalResult()).get("text", "")).strip()
+                    if txt:
+                        return txt
+            except Exception:
+                pass
+
+        if airgap:
+            if not getattr(self, "_airgap_stt_warned", False):
+                self._airgap_stt_warned = True
+                self._log(
+                    "Air-Gap Mode active: Cloud Google Speech blocked. Use typed console or install local faster-whisper/vosk."
+                )
+            return ""
 
         lang_pref = (getattr(self.config, "voice_language", "auto") or "auto").strip()
         langs = ("en-IN", "hi-IN") if lang_pref.lower() == "auto" else (lang_pref,)
@@ -695,13 +742,21 @@ class VoiceAssistant:
         return f"{key.title()} mode activated: " + "; ".join(steps)
 
     def _check_passphrase(self, raw_cmd: str, action_label: str) -> Optional[str]:
-        """Require configured critical_passphrase before executing high-impact commands."""
+        """Require configured critical_passphrase and optional Two-Key interlock."""
         phrase = getattr(self.config, "critical_passphrase", "").strip()
-        if not phrase:
-            return None
-        if phrase.lower() in raw_cmd.lower():
-            return None
-        return f"Safety passphrase required to {action_label}."
+        if phrase and phrase.lower() not in raw_cmd.lower():
+            msg = f"Safety passphrase required to {action_label}."
+            if self.blackbox is not None:
+                self.blackbox.record("SECURITY", gesture="PASSPHRASE_DENY", detail=msg)  # type: ignore[attr-defined]
+            return msg
+
+        if getattr(self.config, "two_key_interlock_enabled", False) and self.interlock is not None:
+            ok, gate_msg = self.interlock.consume_if_armed(action_label)  # type: ignore[attr-defined]
+            if not ok:
+                if self.blackbox is not None:
+                    self.blackbox.record("SECURITY", gesture="INTERLOCK_DENY", detail=gate_msg)  # type: ignore[attr-defined]
+                return gate_msg
+        return None
 
     def execute_command(self, command: str, speak_response: bool = True) -> str:
         """Route a bilingual command (English, Hindi, Hinglish) to tools or the AI agent."""
@@ -794,6 +849,19 @@ class VoiceAssistant:
             if self.on_open_mission is not None:
                 self.on_open_mission()
             response = "Switched to 3D Spacecraft Mission Control mode."
+        elif any(k in low for k in ("waypoint hold", "mission hold", "hold position")):
+            if self.on_mission_command is not None:
+                response = self.on_mission_command("WAYPOINT_HOLD")
+            else:
+                response = "Mission Uplink -> WAYPOINT_HOLD"
+        elif any(k in low for k in ("return to launch", "mission rtl")):
+            guard = self._check_passphrase(raw_cmd, "return to launch")
+            if guard:
+                response = guard
+            elif self.on_mission_command is not None:
+                response = self.on_mission_command("RTL")
+            else:
+                response = "Mission Uplink -> RTL"
 
         # 5. Virtual keyboard
         elif "show keyboard" in low or "open keyboard" in low or "virtual keyboard" in low:
@@ -956,6 +1024,14 @@ class VoiceAssistant:
         # 15. General Agentic AI ("Chalta Firta AI": multi-turn LLM + tool calling + math + live web fallback)
         if response is None:
             response = self.ai.ask_agent(raw_cmd, self._run_agent_tool)
+
+        if self.blackbox is not None:
+            self.blackbox.record(  # type: ignore[attr-defined]
+                "VOICE",
+                mode=self.engine.mode.value,
+                gesture="VOICE_CMD",
+                detail=f"{raw_cmd[:100]} -> {response[:120]}",
+            )
 
         self._log(f"JARVIS: {response}")
         if speak_response:

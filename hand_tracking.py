@@ -86,6 +86,39 @@ def distance_2d(p1: Sequence[float], p2: Sequence[float]) -> float:
     return math.hypot(p1[0] - p2[0], p1[1] - p2[1])
 
 
+_NIGHT_LUT_CACHE: dict[float, np.ndarray] = {}
+
+
+def preprocess_night_vision(bgr_frame: np.ndarray, gamma: float = 1.45) -> np.ndarray:
+    """Enhance low-light / gloved / harsh-contrast frames via LAB CLAHE + gamma LUT."""
+    if bgr_frame is None or bgr_frame.size == 0:
+        return bgr_frame
+    lab = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.8, tileGridSize=(8, 8))
+    l_eq = clahe.apply(l_ch)
+    enhanced = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+    g = round(max(0.5, min(3.0, float(gamma))), 2)
+    if abs(g - 1.0) > 0.04:
+        lut = _NIGHT_LUT_CACHE.get(g)
+        if lut is None:
+            inv_g = 1.0 / g
+            lut = np.clip(((np.arange(256, dtype=np.float32) / 255.0) ** inv_g) * 255.0, 0, 255).astype(np.uint8)
+            _NIGHT_LUT_CACHE[g] = lut
+        enhanced = cv2.LUT(enhanced, lut)
+    return enhanced
+
+
+def calibrate_glove_pinch(hands: List[HandData]) -> float:
+    """Compute a robust gloved pinch start threshold from held closed-pinch hand samples."""
+    if not hands:
+        return 0.44
+    ratios = sorted(h.thumb_index_ratio for h in hands)
+    med = ratios[len(ratios) // 2]
+    return round(max(0.35, min(0.56, med + 0.10)), 3)
+
+
 def compute_hand_data(
     landmarks: List[Tuple[float, float, float]],
     frame_width: int,
@@ -174,11 +207,17 @@ class HandTracker:
         min_detection_confidence: float = 0.7,
         min_tracking_confidence: float = 0.7,
         model_path: Optional[str] = None,
+        night_vision: bool = False,
+        night_gamma: float = 1.45,
+        airgap_mode: bool = False,
     ) -> None:
         self._mode = "none"
         self._hands = None
         self._landmarker = None
         self._last_ts_ms = 0
+        self.night_vision = night_vision
+        self.night_gamma = night_gamma
+        self.airgap_mode = airgap_mode
 
         if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
             self._mode = "solutions"
@@ -203,6 +242,8 @@ class HandTracker:
             default_model = BASE_DIR / "models" / "hand_landmarker.task"
         resolved_model = Path(model_path) if model_path else default_model
         if not resolved_model.exists():
+            if self.airgap_mode:
+                raise RuntimeError("Air-gap mode blocks model download; bundle hand_landmarker.task locally.")
             resolved_model.parent.mkdir(parents=True, exist_ok=True)
             import requests
             resp = requests.get(self.MODEL_URL, timeout=30)
@@ -226,7 +267,8 @@ class HandTracker:
             return []
 
         height, width = bgr_frame.shape[:2]
-        rgb_frame = np.ascontiguousarray(cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB))
+        src_frame = preprocess_night_vision(bgr_frame, gamma=self.night_gamma) if self.night_vision else bgr_frame
+        rgb_frame = np.ascontiguousarray(cv2.cvtColor(src_frame, cv2.COLOR_BGR2RGB))
         hands_out: List[HandData] = []
 
         if self._mode == "solutions" and self._hands is not None:
@@ -291,6 +333,7 @@ def draw_hud_overlay(
     effects: Optional[Any] = None,
     gesture_name: str = "IDLE",
     action_triggered: Optional[str] = None,
+    night_vision: bool = False,
 ) -> np.ndarray:
     """Render JARVIS-style sci-fi telemetry and animations onto the webcam frame."""
     h, w = frame.shape[:2]
@@ -406,4 +449,15 @@ def draw_hud_overlay(
         1,
         cv2.LINE_AA,
     )
+    if night_vision:
+        cv2.putText(
+            frame,
+            "NVG // CLAHE ACTIVE",
+            (14, h - 14),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (80, 255, 130),
+            1,
+            cv2.LINE_AA,
+        )
     return frame

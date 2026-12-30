@@ -64,6 +64,10 @@ class GestureEngine:
         on_mission_steer: Optional[Callable[[float, float], None]] = None,
         on_mission_zoom: Optional[Callable[[float], None]] = None,
         on_mission_reset: Optional[Callable[[], None]] = None,
+        biometric_auth: Optional[object] = None,
+        interlock: Optional[object] = None,
+        on_mission_command: Optional[Callable[[str], None]] = None,
+        blackbox: Optional[object] = None,
     ) -> None:
         self.config = config
         self.mouse = mouse or MouseController(
@@ -126,6 +130,10 @@ class GestureEngine:
         self.on_mission_steer = on_mission_steer
         self.on_mission_zoom = on_mission_zoom
         self.on_mission_reset = on_mission_reset
+        self.biometric_auth = biometric_auth
+        self.interlock = interlock
+        self.on_mission_command = on_mission_command
+        self.blackbox = blackbox
         self._prev_zoom_dist: Optional[float] = None
         self._prev_zoom_ts: float = 0.0
 
@@ -142,6 +150,41 @@ class GestureEngine:
     def _emit(self, msg: str) -> None:
         if self.on_event is not None:
             self.on_event(msg)
+
+    def _effective_pinch_thresholds(self) -> Tuple[float, float, float]:
+        if getattr(self.config, "glove_mode", False):
+            p_start = float(getattr(self.config, "glove_pinch_ratio", 0.44))
+            p_rel = p_start + 0.10
+            p_freeze = max(p_rel + 0.06, float(getattr(self.config, "pinch_freeze_ratio", 0.52)))
+            return p_start, p_rel, p_freeze
+        return (
+            self.config.pinch_start_ratio,
+            self.config.pinch_release_ratio,
+            getattr(self.config, "pinch_freeze_ratio", 0.52),
+        )
+
+    def _check_biometric(self, hand: HandData, mode: InteractionMode) -> Optional[GestureResult]:
+        if (
+            getattr(self.config, "biometric_lock_enabled", False)
+            and self.biometric_auth is not None
+            and getattr(self.biometric_auth, "is_enrolled", False)
+        ):
+            ok, dist = self.biometric_auth.verify(hand)  # type: ignore[attr-defined]
+            if not ok:
+                msg = f"Biometric Deny (dist={dist:.2f})"
+                if self.blackbox is not None:
+                    self.blackbox.record(  # type: ignore[attr-defined]
+                        "SECURITY",
+                        mode=mode.value,
+                        gesture="BIO_AUTH_DENIED",
+                        detail=msg,
+                    )
+                return GestureResult(
+                    mode=mode,
+                    gesture_name="BIO_AUTH_DENIED",
+                    action_triggered=msg,
+                )
+        return None
 
     def _reset_hold(self) -> None:
         self._hold_key = None
@@ -391,22 +434,35 @@ class GestureEngine:
             return zoom_res
 
         primary = next((h for h in hands if h.handedness == "Right"), hands[0])
+        bio_block = self._check_biometric(primary, active_mode)
+        if bio_block is not None:
+            return bio_block
+
         self._palm_history.append((ts, primary.palm_center[0], primary.palm_center[1]))
 
         if active_mode == InteractionMode.VOLUME:
-            return self._handle_volume_mode(primary, active_mode)
-        if active_mode == InteractionMode.BRIGHTNESS:
-            return self._handle_brightness_mode(primary, active_mode)
-        if active_mode == InteractionMode.MEDIA:
-            return self._handle_media_mode(primary, active_mode, ts)
-        if active_mode == InteractionMode.APPS:
-            return self._handle_apps_mode(primary, active_mode, ts)
-        if active_mode == InteractionMode.MISSION:
-            return self._handle_mission_mode(primary, active_mode, ts)
-        if active_mode == InteractionMode.KEYBOARD or self.keyboard_visible:
-            return self._handle_keyboard_mode(primary, active_mode, ts)
+            res = self._handle_volume_mode(primary, active_mode)
+        elif active_mode == InteractionMode.BRIGHTNESS:
+            res = self._handle_brightness_mode(primary, active_mode)
+        elif active_mode == InteractionMode.MEDIA:
+            res = self._handle_media_mode(primary, active_mode, ts)
+        elif active_mode == InteractionMode.APPS:
+            res = self._handle_apps_mode(primary, active_mode, ts)
+        elif active_mode == InteractionMode.MISSION:
+            res = self._handle_mission_mode(primary, active_mode, ts)
+        elif active_mode == InteractionMode.KEYBOARD or self.keyboard_visible:
+            res = self._handle_keyboard_mode(primary, active_mode, ts)
+        else:
+            res = self._handle_mouse_mode(primary, active_mode, ts)
 
-        return self._handle_mouse_mode(primary, active_mode, ts)
+        if self.blackbox is not None and res.action_triggered:
+            self.blackbox.record(  # type: ignore[attr-defined]
+                "GESTURE",
+                mode=res.mode.value,
+                gesture=res.gesture_name,
+                detail=res.action_triggered,
+            )
+        return res
 
     def _handle_volume_mode(self, hand: HandData, mode: InteractionMode) -> GestureResult:
         vol = self.volume.set_from_pinch_ratio(hand.thumb_index_ratio)
@@ -483,8 +539,8 @@ class GestureEngine:
                 return GestureResult(mode=self.mode, gesture_name="TOGGLE_KEYBOARD", action_triggered=msg)
             return GestureResult(mode=mode, gesture_name="HOLD_CLOSE_KB", hold_progress=prog)
 
+        p_start, p_rel, pinch_freeze = self._effective_pinch_thresholds()
         ix, iy = hand.index_tip
-        pinch_freeze = getattr(self.config, "pinch_freeze_ratio", 0.52)
         if self.mouse._initialized and (self._keyboard_pinch_active or hand.thumb_index_ratio <= pinch_freeze):
             cx, cy = self.mouse.current_pos
         else:
@@ -492,32 +548,34 @@ class GestureEngine:
         if self.on_keyboard_hover is not None:
             self.on_keyboard_hover(cx, cy)
 
-        if not self._keyboard_pinch_active and hand.thumb_index_ratio <= self.config.pinch_start_ratio:
+        if not self._keyboard_pinch_active and hand.thumb_index_ratio <= p_start:
             self._keyboard_pinch_active = True
             key = self.on_keyboard_press(cx, cy) if self.on_keyboard_press else None
             if key:
                 msg = f"Typed: {key}"
                 self._emit(msg)
                 return GestureResult(mode=mode, gesture_name="KEYBOARD_TYPE", action_triggered=msg, cursor_pos=(cx, cy))
-        elif self._keyboard_pinch_active and hand.thumb_index_ratio >= self.config.pinch_release_ratio:
+        elif self._keyboard_pinch_active and hand.thumb_index_ratio >= p_rel:
             self._keyboard_pinch_active = False
 
         return GestureResult(mode=mode, gesture_name="KEYBOARD_CURSOR", cursor_pos=(cx, cy))
 
     def _handle_mouse_mode(self, hand: HandData, mode: InteractionMode, ts: float) -> GestureResult:
         f = hand.fingers_up
+        p_start, p_rel, pinch_freeze = self._effective_pinch_thresholds()
+        self.drag_drop.pinch_start_ratio = p_start
+        self.drag_drop.pinch_release_ratio = p_rel
 
         # 1. Cursor Movement & Click / Double Click / Drag & Drop:
         # Active when Index is up, or while pinched/pending/dragging with middle/ring/pinky down.
         pinch_or_active = (
             self.drag_drop.state != DragState.IDLE
-            or hand.thumb_index_ratio <= self.config.pinch_start_ratio
+            or hand.thumb_index_ratio <= p_start
         )
         if (f[2] == 0 and f[3] == 0 and f[4] == 0 and (f[1] == 1 or pinch_or_active)) or self.drag_drop.is_dragging:
             self._prev_scroll_y = None
             self._reset_hold()
             ix, iy = hand.index_tip
-            pinch_freeze = getattr(self.config, "pinch_freeze_ratio", 0.52)
             # Freeze cursor while thumb+index are pinching so bending the index down never misses the target!
             should_freeze = (
                 self.mouse._initialized
@@ -691,6 +749,11 @@ class GestureEngine:
         if f == (1, 0, 0, 0, 1) or (hand.thumb_pinky_ratio <= self.config.pinky_pinch_ratio and f[1] == 0 and f[2] == 0):
             fired, prog = self._check_hold("delete_file", 0.80, 1.5, ts)
             if fired:
+                if getattr(self.config, "two_key_interlock_enabled", False) and self.interlock is not None:
+                    ok, gate_msg = self.interlock.consume_if_armed("delete file", now=ts)  # type: ignore[attr-defined]
+                    if not ok:
+                        self._emit(gate_msg)
+                        return GestureResult(mode=mode, gesture_name="INTERLOCK_BLOCKED", action_triggered=gate_msg, hold_progress=1.0)
                 msg = self.file_manager.delete_selected()
                 self._emit(msg)
                 return GestureResult(mode=mode, gesture_name="DELETE_FILE", action_triggered=msg, hold_progress=1.0)
@@ -712,10 +775,28 @@ class GestureEngine:
             self._reset_hold()
             return GestureResult(mode=mode, gesture_name="CLUTCH_PAUSE", cursor_pos=self.mouse.current_pos)
 
+        # 7c. Tactical Arm Salute (Thumb + Index + Pinky) -> Arm Two-Key Safety Interlock
+        if f == (1, 1, 0, 0, 1):
+            fired, prog = self._check_hold("arm_two_key", 0.45, 2.0, ts)
+            if fired:
+                if self.interlock is not None:
+                    win_sec = self.interlock.arm(source="GESTURE", now=ts)  # type: ignore[attr-defined]
+                    msg = f"TWO-KEY ARMED ({win_sec:.0f}s)"
+                else:
+                    msg = "TWO-KEY ARMED"
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="TWO_KEY_ARMED", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_TWO_KEY_ARM", hold_progress=prog)
+
         # 8. Closed Fist -> Lock Screen (with 2.0s hold safety)
         if f == (0, 0, 0, 0, 0) and self.config.enable_lock_gesture:
             fired, prog = self._check_hold("lock_screen", self.config.lock_hold_seconds, 3.0, ts)
             if fired:
+                if getattr(self.config, "two_key_interlock_enabled", False) and self.interlock is not None:
+                    ok, gate_msg = self.interlock.consume_if_armed("lock screen", now=ts)  # type: ignore[attr-defined]
+                    if not ok:
+                        self._emit(gate_msg)
+                        return GestureResult(mode=mode, gesture_name="INTERLOCK_BLOCKED", action_triggered=gate_msg, hold_progress=1.0)
                 msg = self.launcher.lock_screen()
                 self._emit(msg)
                 return GestureResult(mode=mode, gesture_name="LOCK_SCREEN", action_triggered=msg, hold_progress=1.0)
@@ -775,7 +856,7 @@ class GestureEngine:
     def _handle_mission_mode(
         self, hand: HandData, mode: InteractionMode, ts: float
     ) -> GestureResult:
-        """Steer, clutch-freeze, or reset the 3D Spacecraft Digital Twin."""
+        """Steer, clutch-freeze, uplink WAYPOINT_HOLD/RTL, or reset the 3D Digital Twin."""
         f = hand.fingers_up
         if f == (1, 1, 1, 1, 1):
             fired, prog = self._check_hold("mission_reset", 0.5, 1.5, ts)
@@ -791,6 +872,43 @@ class GestureEngine:
                     hold_progress=1.0,
                 )
             return GestureResult(mode=mode, gesture_name="HOLD_MISSION_RESET", hold_progress=prog)
+
+        if f == (0, 1, 1, 0, 0):
+            fired, prog = self._check_hold("mission_hold", 0.6, 2.0, ts)
+            if fired:
+                if self.on_mission_command is not None:
+                    self.on_mission_command("WAYPOINT_HOLD")
+                msg = "Mission Uplink -> WAYPOINT_HOLD"
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="MISSION_HOLD", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_MISSION_WAYPOINT", hold_progress=prog)
+
+        if f == (1, 0, 0, 0, 1):
+            fired, prog = self._check_hold("mission_rtl", 0.7, 2.5, ts)
+            if fired:
+                if getattr(self.config, "two_key_interlock_enabled", False) and self.interlock is not None:
+                    ok, gate_msg = self.interlock.consume_if_armed("mission RTL", now=ts)  # type: ignore[attr-defined]
+                    if not ok:
+                        self._emit(gate_msg)
+                        return GestureResult(mode=mode, gesture_name="INTERLOCK_BLOCKED", action_triggered=gate_msg, hold_progress=1.0)
+                if self.on_mission_command is not None:
+                    self.on_mission_command("RTL")
+                msg = "Mission Uplink -> RTL"
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="MISSION_RTL", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_MISSION_RTL", hold_progress=prog)
+
+        if f == (1, 1, 0, 0, 1):
+            fired, prog = self._check_hold("arm_two_key", 0.45, 2.0, ts)
+            if fired:
+                if self.interlock is not None:
+                    win_sec = self.interlock.arm(source="GESTURE", now=ts)  # type: ignore[attr-defined]
+                    msg = f"TWO-KEY ARMED ({win_sec:.0f}s)"
+                else:
+                    msg = "TWO-KEY ARMED"
+                self._emit(msg)
+                return GestureResult(mode=mode, gesture_name="TWO_KEY_ARMED", action_triggered=msg, hold_progress=1.0)
+            return GestureResult(mode=mode, gesture_name="HOLD_TWO_KEY_ARM", hold_progress=prog)
 
         self._reset_hold()
         if f == (0, 0, 0, 0, 1):

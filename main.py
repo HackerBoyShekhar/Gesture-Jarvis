@@ -20,10 +20,12 @@ from ai import AIAssistant
 from config import BUNDLE_DIR, AppConfig
 from custom_gestures import CustomGestureClassifier, extract_landmark_features
 from gestures import GestureEngine, GestureResult, InteractionMode
-from hand_tracking import HandTracker, draw_hud_overlay
+from hand_tracking import HandData, HandTracker, calibrate_glove_pinch, draw_hud_overlay
 from hud_effects import HudEffectsEngine
 from mini_hud import MiniHudOverlay
 from mission_hud import MissionControlWindow
+from mission_security import BlackboxRecorder, OperatorBiometricAuth, TwoKeyInterlock
+from telemetry_bridge import TelemetryBridge
 from virtual_keyboard import VirtualKeyboardWindow
 from voice import VoiceAssistant
 
@@ -107,6 +109,16 @@ class GestureJarvisApp:
         self._capture_active = False
         self._capture_goal = 30
         self._capture_samples: List[np.ndarray] = []
+        self._bio_capture_active = False
+        self._bio_capture_samples: List[HandData] = []
+        self._glove_capture_active = False
+        self._glove_capture_samples: List[HandData] = []
+        self._active_tracker: Optional[HandTracker] = None
+
+        self.blackbox = BlackboxRecorder()
+        self.biometric_auth = OperatorBiometricAuth()
+        self.interlock = TwoKeyInterlock()
+        self.telemetry_bridge = TelemetryBridge()
 
         self.ai = AIAssistant(config)
         self.custom_classifier = CustomGestureClassifier()
@@ -122,6 +134,10 @@ class GestureJarvisApp:
             on_mission_steer=lambda nx, ny: self._ui_queue.put(("mission_steer", nx, ny)),
             on_mission_zoom=lambda dz: self._ui_queue.put(("mission_zoom", dz)),
             on_mission_reset=lambda: self._ui_queue.put(("mission_reset",)),
+            biometric_auth=self.biometric_auth,
+            interlock=self.interlock,
+            on_mission_command=self._handle_mission_uplink,
+            blackbox=self.blackbox,
         )
         self.keyboard = VirtualKeyboardWindow(
             parent=self.root,
@@ -129,7 +145,12 @@ class GestureJarvisApp:
             on_close=self._on_keyboard_closed,
         )
         self.mini_hud = MiniHudOverlay(self.root)
-        self.mission_hud = MissionControlWindow(self.root)
+        self.mission_hud = MissionControlWindow(
+            self.root,
+            telemetry=self.telemetry_bridge,
+            udp_port=config.telemetry_udp_port,
+            on_command=self.log_message,
+        )
         self.voice = VoiceAssistant(
             config=config,
             engine=self.engine,
@@ -141,6 +162,9 @@ class GestureJarvisApp:
             on_sleep_ui=self._sleep_ui_from_thread,
             on_close_app=self._close_app_from_thread,
             on_open_mission=lambda: self.root.after(0, self.open_mission_control),
+            interlock=self.interlock,
+            blackbox=self.blackbox,
+            on_mission_command=self._handle_mission_uplink,
         )
 
         # Tk variables
@@ -152,6 +176,11 @@ class GestureJarvisApp:
         self.var_gesture_active = tk.BooleanVar(value=True)
         self.var_dwell_click = tk.BooleanVar(value=config.enable_dwell_click)
         self.var_mini_hud = tk.BooleanVar(value=config.enable_mini_hud)
+        self.var_airgap = tk.BooleanVar(value=config.airgap_mode)
+        self.var_night_vision = tk.BooleanVar(value=config.night_vision_enabled)
+        self.var_glove_mode = tk.BooleanVar(value=config.glove_mode)
+        self.var_biometric = tk.BooleanVar(value=config.biometric_lock_enabled)
+        self.var_two_key = tk.BooleanVar(value=config.two_key_interlock_enabled)
         self.var_voice_lang = tk.StringVar(value=config.voice_language)
         self.var_status = tk.StringVar(value="IDLE // Ready")
         self.var_mode = tk.StringVar(value=InteractionMode.MOUSE.value)
@@ -180,6 +209,7 @@ class GestureJarvisApp:
         ).pack(side=tk.LEFT, pady=12)
 
         self._make_btn(header, "Settings", self.open_settings_dialog).pack(side=tk.RIGHT, padx=(0, 12), pady=10)
+        self._make_btn(header, "Security & Blackbox", self.open_security_dialog).pack(side=tk.RIGHT, padx=(0, 6), pady=10)
         self._make_btn(header, "Gesture Studio", self.open_gesture_studio).pack(side=tk.RIGHT, padx=(0, 6), pady=10)
         self._make_btn(header, "3D Mission Twin", self.open_mission_control, accent=True).pack(side=tk.RIGHT, padx=(0, 6), pady=10)
 
@@ -229,6 +259,15 @@ class GestureJarvisApp:
         self._make_check(cam_bar, "TTS", self.var_tts_enabled, self._sync_toggles).pack(side=tk.LEFT, padx=6)
 
         self._make_btn(cam_bar, "Gesture Guide", self.show_gesture_guide).pack(side=tk.RIGHT, padx=4)
+
+        # Tactical Defense & Aerospace Bar
+        cam_bar2 = tk.Frame(left_col, bg="#0b1524", pady=4, padx=8)
+        cam_bar2.pack(fill=tk.X, pady=(4, 0))
+        self._make_check(cam_bar2, "Night-Ops CLAHE", self.var_night_vision, self._sync_toggles).pack(side=tk.LEFT, padx=6)
+        self._make_check(cam_bar2, "Glove Mode", self.var_glove_mode, self._sync_toggles).pack(side=tk.LEFT, padx=6)
+        self._make_check(cam_bar2, "Air-Gap (Offline)", self.var_airgap, self._sync_toggles).pack(side=tk.LEFT, padx=6)
+        self._make_check(cam_bar2, "Biometric Lock", self.var_biometric, self._sync_toggles).pack(side=tk.LEFT, padx=6)
+        self._make_check(cam_bar2, "Two-Key Interlock", self.var_two_key, self._sync_toggles).pack(side=tk.LEFT, padx=6)
 
         # Right column: Modes, Quick Launchers, Voice/AI Console
         right_col = tk.Frame(main, bg=BG_DARK, width=420)
@@ -395,6 +434,16 @@ class GestureJarvisApp:
         self.config.dry_run = self.var_dry_run.get()
         self.config.enable_lock_gesture = self.var_lock_enabled.get()
         self.config.tts_enabled = self.var_tts_enabled.get()
+        self.config.airgap_mode = self.var_airgap.get()
+        self.config.night_vision_enabled = self.var_night_vision.get()
+        self.config.glove_mode = self.var_glove_mode.get()
+        self.config.biometric_lock_enabled = self.var_biometric.get()
+        self.config.two_key_interlock_enabled = self.var_two_key.get()
+
+        if self._active_tracker is not None:
+            self._active_tracker.night_vision = self.config.night_vision_enabled
+            self._active_tracker.night_gamma = self.config.night_vision_gamma
+            self._active_tracker.airgap_mode = self.config.airgap_mode
 
         self.engine.mouse.dry_run = self.config.dry_run
         self.engine.volume.dry_run = self.config.dry_run
@@ -403,6 +452,135 @@ class GestureJarvisApp:
         self.engine.screenshot.dry_run = self.config.dry_run
         self.voice.tts.enabled = self.config.tts_enabled
         self.voice.tts.dry_run = self.config.dry_run
+        self.voice.tts.airgap_mode = self.config.airgap_mode
+
+    def _handle_mission_uplink(self, cmd_name: str) -> str:
+        msg = self.telemetry_bridge.send_command(cmd_name)
+        self.blackbox.record("TELEMETRY", mode=self.engine.mode.value, gesture=cmd_name, detail=msg)
+        return msg
+
+    def open_security_dialog(self) -> None:
+        """Open Tactical Security, Air-Gap Compliance, Biometric Auth & SHA-256 Blackbox Audit modal."""
+        win = tk.Toplevel(self.root)
+        win.title("JARVIS // Tactical Security & Blackbox Flight Recorder")
+        win.configure(bg=BG_DARK)
+        win.geometry("680x580")
+        win.transient(self.root)
+
+        panel = tk.Frame(win, bg=BG_PANEL, padx=14, pady=12)
+        panel.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+
+        stats = self.blackbox.stats()
+        bio_stat = "ENROLLED" if self.biometric_auth.is_enrolled else "NOT ENROLLED"
+        var_info = tk.StringVar(
+            value=(
+                f"Latency p50={stats['p50_ms']:.1f}ms | p95={stats['p95_ms']:.1f}ms | "
+                f"Biometric={bio_stat} | Glove Pinch={self.config.glove_pinch_ratio:.2f}"
+            )
+        )
+        tk.Label(panel, textvariable=var_info, bg="#091321", fg=ACCENT, font=("Consolas", 9), anchor="w", padx=8, pady=8).pack(fill=tk.X, pady=(0, 8))
+
+        toggles = tk.Frame(panel, bg=BG_PANEL)
+        toggles.pack(fill=tk.X, pady=(0, 8))
+        self._make_check(toggles, "Air-Gap (Zero Cloud/Network)", self.var_airgap, self._sync_toggles).pack(anchor="w")
+        self._make_check(toggles, "Operator Biometric Hand Auth", self.var_biometric, self._sync_toggles).pack(anchor="w")
+        self._make_check(toggles, "Two-Key Interlock (Thumb+Idx+Pinky 0.45s arm)", self.var_two_key, self._sync_toggles).pack(anchor="w")
+        self._make_check(toggles, "Night-Ops CLAHE + Gamma Vision", self.var_night_vision, self._sync_toggles).pack(anchor="w")
+        self._make_check(toggles, "Glove Pinch Threshold Adaptation", self.var_glove_mode, self._sync_toggles).pack(anchor="w")
+
+        audit_box = scrolledtext.ScrolledText(panel, bg="#060c16", fg="#bfefff", font=("Consolas", 8), height=14, relief=tk.FLAT)
+        audit_box.pack(fill=tk.BOTH, expand=True, pady=(4, 10))
+
+        def _refresh_log() -> None:
+            audit_box.configure(state=tk.NORMAL)
+            audit_box.delete("1.0", tk.END)
+            for row in self.blackbox.tail(35):
+                audit_box.insert(
+                    tk.END,
+                    f"[{row.get('seq')}] {row.get('event_type'):<9} | {row.get('gesture'):<16} | "
+                    f"{row.get('detail', '')[:54]} | #{str(row.get('hash', ''))[:10]}\n",
+                )
+            audit_box.configure(state=tk.DISABLED)
+
+        def _verify_chain() -> None:
+            ok, n, msg = self.blackbox.verify_chain()
+            var_info.set(msg)
+            self.log_message(f"BLACKBOX AUDIT: {msg}")
+            if not ok:
+                messagebox.showwarning("Blackbox Tamper Check", msg, parent=win)
+            _refresh_log()
+
+        def _enroll_bio() -> None:
+            if not self._camera_running:
+                var_info.set("Start Camera first to capture 15 hand frames for Operator Biometrics.")
+                return
+            with self._studio_lock:
+                self._bio_capture_samples = []
+                self._bio_capture_active = True
+            var_info.set("Capturing 15 hand geometry frames... hold open hand toward camera.")
+
+            def _poll_bio() -> None:
+                if not win.winfo_exists():
+                    return
+                with self._studio_lock:
+                    cnt = len(self._bio_capture_samples)
+                    active = self._bio_capture_active
+                    samples = list(self._bio_capture_samples)
+                if active:
+                    var_info.set(f"Biometric Enrollment: {cnt} / 15 frames...")
+                    win.after(80, _poll_bio)
+                elif len(samples) >= 5:
+                    self.biometric_auth.enroll(samples)
+                    self.var_biometric.set(True)
+                    self._sync_toggles()
+                    self.blackbox.record("SECURITY", gesture="BIO_ENROLLED", detail=f"Enrolled from {len(samples)} frames")
+                    var_info.set(f"Operator Biometric ENROLLED ({len(samples)} frames) & Lock Enabled.")
+                    _refresh_log()
+
+            win.after(80, _poll_bio)
+
+        def _calibrate_glove() -> None:
+            if not self._camera_running:
+                var_info.set("Start Camera first and hold a gloved closed pinch for calibration.")
+                return
+            with self._studio_lock:
+                self._glove_capture_samples = []
+                self._glove_capture_active = True
+            var_info.set("Glove Calibration: hold closed thumb+index pinch (15 frames)...")
+
+            def _poll_glv() -> None:
+                if not win.winfo_exists():
+                    return
+                with self._studio_lock:
+                    cnt = len(self._glove_capture_samples)
+                    active = self._glove_capture_active
+                    samples = list(self._glove_capture_samples)
+                if active:
+                    var_info.set(f"Glove Pinch Calibration: {cnt} / 15 frames...")
+                    win.after(80, _poll_glv)
+                elif len(samples) >= 5:
+                    thresh = calibrate_glove_pinch(samples)
+                    self.config.glove_pinch_ratio = thresh
+                    self.var_glove_mode.set(True)
+                    self._sync_toggles()
+                    var_info.set(f"Glove Mode calibrated: pinch_ratio={thresh:.3f} (Active).")
+
+            win.after(80, _poll_glv)
+
+        def _clear_bio() -> None:
+            self.biometric_auth.clear_profile()
+            self.var_biometric.set(False)
+            self._sync_toggles()
+            var_info.set("Operator Biometric profile cleared.")
+
+        row1 = tk.Frame(panel, bg=BG_PANEL)
+        row1.pack(fill=tk.X)
+        self._make_btn(row1, "Verify SHA-256 Chain", _verify_chain, accent=True).pack(side=tk.LEFT, padx=(0, 6))
+        self._make_btn(row1, "Enroll Biometric Hand", _enroll_bio).pack(side=tk.LEFT, padx=6)
+        self._make_btn(row1, "Calibrate Glove", _calibrate_glove).pack(side=tk.LEFT, padx=6)
+        self._make_btn(row1, "Clear Bio", _clear_bio).pack(side=tk.LEFT, padx=6)
+        self._make_btn(row1, "Close", win.destroy).pack(side=tk.RIGHT)
+        _refresh_log()
 
     def select_mode(self, mode: InteractionMode) -> None:
         self.engine.set_mode(mode)
@@ -432,12 +610,19 @@ class GestureJarvisApp:
         if not hands:
             return
         with self._studio_lock:
-            if not self._capture_active or len(self._capture_samples) >= self._capture_goal:
-                return
-            feat = extract_landmark_features(hands[0])
-            self._capture_samples.append(feat)
-            if len(self._capture_samples) >= self._capture_goal:
-                self._capture_active = False
+            if self._capture_active and len(self._capture_samples) < self._capture_goal:
+                feat = extract_landmark_features(hands[0])
+                self._capture_samples.append(feat)
+                if len(self._capture_samples) >= self._capture_goal:
+                    self._capture_active = False
+            if self._bio_capture_active and len(self._bio_capture_samples) < 15:
+                self._bio_capture_samples.append(hands[0])
+                if len(self._bio_capture_samples) >= 15:
+                    self._bio_capture_active = False
+            if self._glove_capture_active and len(self._glove_capture_samples) < 15:
+                self._glove_capture_samples.append(hands[0])
+                if len(self._glove_capture_samples) >= 15:
+                    self._glove_capture_active = False
 
     def open_gesture_studio(self) -> None:
         """Open Personal ML Gesture Studio to record live poses and train the on-device classifier."""
@@ -971,7 +1156,11 @@ class GestureJarvisApp:
                 max_num_hands=self.config.max_num_hands,
                 min_detection_confidence=self.config.min_detection_confidence,
                 min_tracking_confidence=self.config.min_tracking_confidence,
+                night_vision=self.config.night_vision_enabled,
+                night_gamma=self.config.night_vision_gamma,
+                airgap_mode=self.config.airgap_mode,
             )
+            self._active_tracker = tracker
             self.log_message("Webcam & MediaPipe hand tracker started.")
 
             prev_t = time.monotonic()
@@ -988,6 +1177,7 @@ class GestureJarvisApp:
                 t_inf0 = time.perf_counter()
                 hands = tracker.process(frame)
                 infer_ms = (time.perf_counter() - t_inf0) * 1000.0
+                self.blackbox.record_latency(infer_ms)
                 self._capture_studio_frame(hands)
                 if self._gesture_active:
                     res = self.engine.process_hands(hands)
@@ -1015,12 +1205,14 @@ class GestureJarvisApp:
                     effects=self._hud_effects,
                     gesture_name=res.gesture_name,
                     action_triggered=res.action_triggered,
+                    night_vision=self.config.night_vision_enabled,
                 )
                 self._ui_queue.put(("frame", frame, res, infer_ms))
         except Exception as exc:
             self.log_message(f"Camera error: {exc}")
             self._ui_queue.put(("camera_failed",))
         finally:
+            self._active_tracker = None
             if tracker is not None:
                 tracker.close()
             if cap is not None:
@@ -1088,7 +1280,17 @@ class GestureJarvisApp:
 
         if latest_result is not None:
             lat = f" | {latest_infer_ms:.1f}ms" if latest_infer_ms > 0 else ""
-            self.var_status.set(f"{latest_result.mode.value} // {latest_result.gesture_name}{lat}")
+            tags: List[str] = []
+            if self.config.airgap_mode:
+                tags.append("AIRGAP")
+            if self.config.night_vision_enabled:
+                tags.append("NVG")
+            if self.config.glove_mode:
+                tags.append("GLOVE")
+            if self.interlock.is_armed():
+                tags.append("ARMED")
+            tag_str = f" [{' '.join(tags)}]" if tags else ""
+            self.var_status.set(f"{latest_result.mode.value} // {latest_result.gesture_name}{lat}{tag_str}")
             if self.mini_hud.is_visible:
                 self.mini_hud.update_state(
                     latest_result.mode.value,
@@ -1209,9 +1411,11 @@ class GestureJarvisApp:
 
     def on_close(self) -> None:
         self.stop_camera()
+        self.telemetry_bridge.stop()
         self.voice.shutdown()
         self.keyboard.hide()
         self.mini_hud.hide()
+        self.mission_hud.hide()
         if self._tray_icon is not None:
             try:
                 self._tray_icon.stop()
