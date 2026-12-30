@@ -360,7 +360,10 @@ class VoiceAssistant:
 
     def start_listening(self) -> bool:
         """Start background microphone wake-word & command loop if SpeechRecognition is available."""
-        if self._listening or not self.config.voice_enabled:
+        if self._listening:
+            return False
+        if not self.config.voice_enabled:
+            self._log("Voice mic disabled (enable 'Voice Mic' checkbox to listen).")
             return False
         try:
             import speech_recognition as sr  # type: ignore

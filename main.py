@@ -97,6 +97,7 @@ class GestureJarvisApp:
         self._tray_icon = None
 
         self._ui_queue: queue.Queue[tuple] = queue.Queue()
+        self._started_dry_run = bool(config.dry_run)
         self._camera_running = False
         self._gesture_active = True
         self._merging_lock = threading.Lock()
@@ -171,6 +172,7 @@ class GestureJarvisApp:
         self.var_dry_run = tk.BooleanVar(value=config.dry_run)
         self.var_lock_enabled = tk.BooleanVar(value=config.enable_lock_gesture)
         self.var_tts_enabled = tk.BooleanVar(value=config.tts_enabled)
+        self.var_voice_enabled = tk.BooleanVar(value=config.voice_enabled)
         self.var_mirror = tk.BooleanVar(value=config.mirror_camera)
         self.var_landmarks = tk.BooleanVar(value=config.show_hud_landmarks)
         self.var_gesture_active = tk.BooleanVar(value=True)
@@ -257,6 +259,7 @@ class GestureJarvisApp:
         self._make_check(cam_bar, "Dry Run", self.var_dry_run, self._sync_toggles).pack(side=tk.LEFT, padx=6)
         self._make_check(cam_bar, "Fist Lock", self.var_lock_enabled, self._sync_toggles).pack(side=tk.LEFT, padx=6)
         self._make_check(cam_bar, "TTS", self.var_tts_enabled, self._sync_toggles).pack(side=tk.LEFT, padx=6)
+        self._make_check(cam_bar, "Voice Mic", self.var_voice_enabled, self._sync_toggles).pack(side=tk.LEFT, padx=6)
 
         self._make_btn(cam_bar, "Gesture Guide", self.show_gesture_guide).pack(side=tk.RIGHT, padx=4)
 
@@ -434,6 +437,14 @@ class GestureJarvisApp:
         self.config.dry_run = self.var_dry_run.get()
         self.config.enable_lock_gesture = self.var_lock_enabled.get()
         self.config.tts_enabled = self.var_tts_enabled.get()
+        want_voice = self.var_voice_enabled.get()
+        if want_voice != self.config.voice_enabled:
+            self.config.voice_enabled = want_voice
+            if want_voice:
+                self.voice.start_listening()
+            else:
+                self.voice.stop_listening()
+                self.log_message("Voice mic paused.")
         self.config.airgap_mode = self.var_airgap.get()
         self.config.night_vision_enabled = self.var_night_vision.get()
         self.config.glove_mode = self.var_glove_mode.get()
@@ -1421,7 +1432,8 @@ class GestureJarvisApp:
                 self._tray_icon.stop()
             except Exception:
                 pass
-        self.config.save()
+        if not self._started_dry_run:
+            self.config.save()
         self.root.destroy()
 
     def run(self) -> None:
