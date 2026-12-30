@@ -21,6 +21,7 @@ from config import BUNDLE_DIR, AppConfig
 from gestures import GestureEngine, GestureResult, InteractionMode
 from hand_tracking import HandTracker, draw_hud_overlay
 from hud_effects import HudEffectsEngine
+from mini_hud import MiniHudOverlay
 from virtual_keyboard import VirtualKeyboardWindow
 from voice import VoiceAssistant
 
@@ -55,8 +56,13 @@ GESTURE_GUIDE = (
     "• Five Fingers Swipe Left -> Task Switch (Alt+Tab)\n"
     "• Five Fingers Swipe Down -> Minimize All (Win+D)\n"
     "• Rock Sign (Index+Pinky) -> Toggle Virtual Keyboard\n"
+    "• Pinky Only Up           -> Mouse-Lift Clutch (Pause Cursor)\n"
     "• Closed Fist (Hold 2.0s) -> Lock Screen\n"
     "• Two Open Hands Together -> Merge 2 Selected Folders\n\n"
+    "=== VOICE & AI EXTRAS ===\n"
+    "• Wake / Sleep / Exit     -> 'Uth jao Jarvis' / 'So jao' / 'Band ho jao'\n"
+    "• Screen Vision AI        -> 'What is on my screen?' / 'Explain this error'\n"
+    "• Workflow Macros         -> 'Coding mode' / 'Study mode' / 'Meeting mode'\n\n"
     "=== DEDICATED MODES (HUD / Voice / Left-Hand Modifier) ===\n"
     "• VOLUME Mode (Left Thumb+Index)  -> Pinch distance = Volume\n"
     "• BRIGHTNESS Mode (Left 3-Finger) -> Hand height = Brightness\n"
@@ -107,6 +113,7 @@ class GestureJarvisApp:
             mouse=self.engine.mouse,
             on_close=self._on_keyboard_closed,
         )
+        self.mini_hud = MiniHudOverlay(self.root)
         self.voice = VoiceAssistant(
             config=config,
             engine=self.engine,
@@ -126,6 +133,8 @@ class GestureJarvisApp:
         self.var_mirror = tk.BooleanVar(value=config.mirror_camera)
         self.var_landmarks = tk.BooleanVar(value=config.show_hud_landmarks)
         self.var_gesture_active = tk.BooleanVar(value=True)
+        self.var_dwell_click = tk.BooleanVar(value=config.enable_dwell_click)
+        self.var_mini_hud = tk.BooleanVar(value=config.enable_mini_hud)
         self.var_voice_lang = tk.StringVar(value=config.voice_language)
         self.var_status = tk.StringVar(value="IDLE // Ready")
         self.var_mode = tk.StringVar(value=InteractionMode.MOUSE.value)
@@ -191,8 +200,10 @@ class GestureJarvisApp:
         self.btn_camera = self._make_btn(cam_bar, "Start Camera", self.toggle_camera, accent=True)
         self.btn_camera.pack(side=tk.LEFT, padx=4)
 
-        self._make_check(cam_bar, "Gestures Active", self.var_gesture_active, self._sync_toggles).pack(side=tk.LEFT, padx=8)
-        self._make_check(cam_bar, "Mirror", self.var_mirror, self._sync_toggles).pack(side=tk.LEFT, padx=6)
+        self._make_check(cam_bar, "Gestures Active", self.var_gesture_active, self._sync_toggles).pack(side=tk.LEFT, padx=6)
+        self._make_check(cam_bar, "Dwell Click", self.var_dwell_click, self._sync_toggles).pack(side=tk.LEFT, padx=4)
+        self._make_check(cam_bar, "Mini HUD", self.var_mini_hud, self._sync_toggles).pack(side=tk.LEFT, padx=4)
+        self._make_check(cam_bar, "Mirror", self.var_mirror, self._sync_toggles).pack(side=tk.LEFT, padx=4)
         self._make_check(cam_bar, "Landmarks", self.var_landmarks, self._sync_toggles).pack(side=tk.LEFT, padx=6)
         self._make_check(cam_bar, "Dry Run", self.var_dry_run, self._sync_toggles).pack(side=tk.LEFT, padx=6)
         self._make_check(cam_bar, "Fist Lock", self.var_lock_enabled, self._sync_toggles).pack(side=tk.LEFT, padx=6)
@@ -351,6 +362,12 @@ class GestureJarvisApp:
 
     def _sync_toggles(self) -> None:
         self._gesture_active = self.var_gesture_active.get()
+        self.config.enable_dwell_click = self.var_dwell_click.get()
+        self.config.enable_mini_hud = self.var_mini_hud.get()
+        if not self.config.enable_mini_hud:
+            self.mini_hud.hide()
+        elif self._camera_running:
+            self.mini_hud.show()
         self.config.mirror_camera = self.var_mirror.get()
         self.config.show_hud_landmarks = self.var_landmarks.get()
         self.config.dry_run = self.var_dry_run.get()
@@ -705,6 +722,8 @@ class GestureJarvisApp:
         self.btn_camera.configure(text="Stop Camera", bg="#ff5252", fg="#ffffff")
         self.var_status.set("INITIALIZING CAMERA...")
         self.log_message("Starting webcam and MediaPipe hand tracker...")
+        if self.config.enable_mini_hud and not self.config.dry_run:
+            self.mini_hud.show()
         self._camera_thread = threading.Thread(target=self._camera_loop, daemon=True)
         self._camera_thread.start()
 
@@ -712,6 +731,7 @@ class GestureJarvisApp:
         self._stop_event.set()
         self._camera_running = False
         self.engine.drag_drop.cancel()
+        self.mini_hud.hide()
         self.btn_camera.configure(text="Start Camera", bg=ACCENT_ALT, fg="#04101c")
         self.var_status.set("CAMERA STOPPED")
         self._photo_ref = None
@@ -839,6 +859,12 @@ class GestureJarvisApp:
 
         if latest_result is not None:
             self.var_status.set(f"{latest_result.mode.value} // {latest_result.gesture_name}")
+            if self.mini_hud.is_visible:
+                self.mini_hud.update_state(
+                    latest_result.mode.value,
+                    latest_result.action_triggered or latest_result.gesture_name,
+                    latest_result.hold_progress,
+                )
             if latest_result.mode != self.engine.mode:
                 self._refresh_mode_buttons()
 
@@ -955,6 +981,7 @@ class GestureJarvisApp:
         self.stop_camera()
         self.voice.shutdown()
         self.keyboard.hide()
+        self.mini_hud.hide()
         if self._tray_icon is not None:
             try:
                 self._tray_icon.stop()

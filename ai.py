@@ -399,3 +399,90 @@ class AIAssistant:
         if summary.startswith("AI backend error"):
             return f"Offline PDF Summary ({Path(pdf_path).name}): {extractive_summary(text)}"
         return summary
+
+    def analyze_image(self, image_path: str | Path, prompt: str = "Describe what is on this screen and explain any error if visible.") -> str:
+        """Analyze a screenshot or image using Gemini Vision, OpenAI Vision, or Ollama multimodal."""
+        import base64
+        import io
+        from PIL import Image
+
+        path = Path(image_path)
+        if not path.is_file():
+            return f"Image not found: {path}"
+
+        img = Image.open(path).convert("RGB")
+        img.thumbnail((1280, 1280))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=82)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        provider = self.active_provider()
+        try:
+            if provider == "gemini" and self.config.gemini_api_key:
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{self.config.gemini_model}:generateContent?key={self.config.gemini_api_key}"
+                )
+                resp = requests.post(
+                    url,
+                    json={
+                        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                        "contents": [{
+                            "parts": [
+                                {"text": prompt},
+                                {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
+                            ]
+                        }],
+                    },
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                parts = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                return "".join(p.get("text", "") for p in parts).strip() or "No vision response."
+
+            if provider == "openai" and self.config.openai_api_key:
+                resp = requests.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.config.openai_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self.config.openai_model,
+                        "messages": [
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": prompt},
+                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                                ],
+                            },
+                        ],
+                        "max_tokens": 400,
+                    },
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                return resp.json()["choices"][0]["message"]["content"].strip()
+
+            if provider == "ollama":
+                url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
+                resp = requests.post(
+                    url,
+                    json={
+                        "model": self.config.ollama_model,
+                        "stream": False,
+                        "messages": [
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": prompt, "images": [b64]},
+                        ],
+                    },
+                    timeout=45,
+                )
+                resp.raise_for_status()
+                return resp.json().get("message", {}).get("content", "").strip()
+        except Exception as exc:
+            return f"Screen Vision unavailable ({exc}). Screenshot saved at {path.name}."
+
+        return f"Screen captured ({path.name}). Add a Gemini/OpenAI key or Ollama vision model in Settings to analyze screenshots."

@@ -566,6 +566,65 @@ class TestBilingualWakeSleepAndAgent(unittest.TestCase):
                 else:
                     os.environ["GEMINI_API_KEY"] = prev
 
+    def test_pinch_freeze_prevents_tap_drift(self) -> None:
+        cfg = AppConfig(dry_run=True, tts_enabled=False)
+        engine = GestureEngine(config=cfg)
+        r1 = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.40, 0.40), thumb_index_ratio=0.75)], now=1.0)
+        target_pos = r1.cursor_pos
+        # Index bends down while approaching pinch (ratio <= 0.52) -> cursor stays frozen on target_pos
+        r2 = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.45, 0.58), thumb_index_ratio=0.46)], now=1.05)
+        self.assertEqual(r2.cursor_pos, target_pos)
+        r3 = engine.process_hands([make_hand((0, 0, 0, 0, 0), palm_xy=(0.46, 0.62), thumb_index_ratio=0.25)], now=1.10)
+        self.assertEqual(r3.cursor_pos, target_pos)
+        r4 = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.45, 0.55), thumb_index_ratio=0.55)], now=1.20)
+        self.assertEqual(r4.gesture_name, "LEFT_CLICK")
+
+    def test_dwell_click_triggers_without_pinch(self) -> None:
+        cfg = AppConfig(dry_run=True, tts_enabled=False, enable_dwell_click=True, dwell_click_seconds=0.8)
+        engine = GestureEngine(config=cfg)
+        r1 = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.50, 0.50), thumb_index_ratio=0.75)], now=1.0)
+        self.assertEqual(r1.gesture_name, "CURSOR")
+        r2 = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.50, 0.50), thumb_index_ratio=0.75)], now=1.5)
+        self.assertGreater(r2.hold_progress, 0.4)
+        r3 = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.50, 0.50), thumb_index_ratio=0.75)], now=1.9)
+        self.assertEqual(r3.gesture_name, "LEFT_CLICK")
+        self.assertEqual(r3.action_triggered, "Dwell Click")
+
+    def test_one_euro_clutch_macros_and_screen_vision(self) -> None:
+        from PIL import Image
+        from mouse_control import OneEuroFilter
+
+        f = OneEuroFilter(min_cutoff=1.0, beta=0.03)
+        v1 = f.filter(100.0, now=1.0)
+        v2 = f.filter(106.0, now=1.03)
+        self.assertGreater(v2, v1)
+        self.assertLess(v2, 106.0)
+
+        cfg = AppConfig(dry_run=True, tts_enabled=False, ai_provider="offline")
+        engine = GestureEngine(config=cfg)
+        # Pinky-only clutch freezes cursor cleanly without triggering lock/delete
+        r_ptr = engine.process_hands([make_hand((0, 1, 0, 0, 0), palm_xy=(0.40, 0.40))], now=1.0)
+        r_clutch = engine.process_hands([make_hand((0, 0, 0, 0, 1), palm_xy=(0.70, 0.70))], now=1.1)
+        self.assertEqual(r_clutch.gesture_name, "CLUTCH_PAUSE")
+        self.assertEqual(r_clutch.cursor_pos, r_ptr.cursor_pos)
+
+        ai = AIAssistant(cfg)
+        voice = VoiceAssistant(cfg, engine, ai)
+        try:
+            voice.handle_spoken_phrase("uth jao jarvis")
+            r_macro = voice.handle_spoken_phrase("coding mode")
+            self.assertIn("Coding mode activated", r_macro or "")
+            r_vis = voice.handle_spoken_phrase("what is on my screen")
+            self.assertIn("Analyze screen", r_vis or "")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                img_path = Path(tmp) / "shot.png"
+                Image.new("RGB", (64, 64), (10, 20, 30)).save(img_path)
+                out = ai.analyze_image(img_path)
+                self.assertIn("Screen captured", out)
+        finally:
+            voice.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,19 +41,25 @@ class AppConfig:
     min_detection_confidence: float = 0.7
     min_tracking_confidence: float = 0.7
 
-    # Cursor mapping & smoothing
+    # Cursor mapping & ergonomic vertical zone
     frame_margin: float = 0.14
-    cursor_smoothing_min: float = 0.22
-    cursor_smoothing_max: float = 0.65
-    cursor_deadzone_px: float = 2.5
+    frame_margin_top: float = 0.16
+    frame_margin_bottom: float = 0.10
+    cursor_smoothing_min: float = 0.14
+    cursor_smoothing_max: float = 0.68
+    cursor_deadzone_px: float = 4.5
 
     # Pinch & Drag-and-Drop thresholds (normalized by hand scale)
-    pinch_start_ratio: float = 0.30
-    pinch_release_ratio: float = 0.40
+    pinch_start_ratio: float = 0.35
+    pinch_release_ratio: float = 0.45
+    pinch_freeze_ratio: float = 0.52
     pinky_pinch_ratio: float = 0.34
     drag_hold_seconds: float = 0.42
     drag_move_threshold_px: float = 14.0
     double_click_window_seconds: float = 0.48
+    enable_dwell_click: bool = False
+    dwell_click_seconds: float = 0.95
+    dwell_radius_px: float = 18.0
 
     # Hold durations & cooldowns (seconds)
     action_hold_seconds: float = 0.65
@@ -73,6 +79,7 @@ class AppConfig:
     enable_lock_gesture: bool = True
     confirm_delete: bool = False
     show_hud_landmarks: bool = True
+    enable_mini_hud: bool = True
 
     # Two-hand Merge Folders gesture
     enable_merge_gesture: bool = True
@@ -113,6 +120,16 @@ class AppConfig:
             "explorer": "explorer",
             "calculator": "calc",
             "notepad": "notepad",
+        }
+    )
+
+    # Multi-step workflow macros
+    macros: Dict[str, dict] = field(
+        default_factory=lambda: {
+            "coding": {"apps": ["vscode", "terminal"], "brightness": 75},
+            "study": {"apps": ["chrome", "calculator"], "brightness": 80},
+            "meeting": {"apps": ["explorer"], "volume": 20},
+            "relax": {"apps": ["youtube"], "volume": 60},
         }
     )
 

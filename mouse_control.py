@@ -126,8 +126,52 @@ def get_screen_size() -> Tuple[int, int]:
     return 1920, 1080
 
 
+class OneEuroFilter:
+    """Velocity-adaptive low-pass filter eliminating tremor at rest while keeping fast sweeps snappy."""
+
+    def __init__(self, min_cutoff: float = 1.2, beta: float = 0.035, d_cutoff: float = 1.0) -> None:
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self._x_prev: Optional[float] = None
+        self._dx_prev: float = 0.0
+        self._t_prev: Optional[float] = None
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * max(cutoff, 1e-4))
+        return 1.0 / (1.0 + tau / max(dt, 1e-4))
+
+    def filter(self, value: float, now: Optional[float] = None) -> float:
+        ts = time.monotonic() if now is None else now
+        if self._t_prev is None or self._x_prev is None:
+            self._x_prev = value
+            self._dx_prev = 0.0
+            self._t_prev = ts
+            return value
+
+        dt = max(ts - self._t_prev, 1e-4)
+        self._t_prev = ts
+
+        dx = (value - self._x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
+        self._dx_prev = dx_hat
+
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff, dt)
+        x_hat = a * value + (1.0 - a) * self._x_prev
+        self._x_prev = x_hat
+        return x_hat
+
+    def reset(self) -> None:
+        self._x_prev = None
+        self._dx_prev = 0.0
+        self._t_prev = None
+
+
 class MouseController:
-    """Smooth gesture-to-cursor controller and Windows input dispatcher."""
+    """Smooth gesture-to-cursor controller with One-Euro filter and Windows input dispatcher."""
 
     def __init__(
         self,
@@ -136,8 +180,12 @@ class MouseController:
         smoothing_max: float = 0.65,
         deadzone_px: float = 2.5,
         dry_run: bool = False,
+        frame_margin_top: Optional[float] = None,
+        frame_margin_bottom: Optional[float] = None,
     ) -> None:
         self.frame_margin = frame_margin
+        self.frame_margin_top = frame_margin if frame_margin_top is None else frame_margin_top
+        self.frame_margin_bottom = frame_margin if frame_margin_bottom is None else frame_margin_bottom
         self.smoothing_min = smoothing_min
         self.smoothing_max = smoothing_max
         self.deadzone_px = deadzone_px
@@ -148,32 +196,46 @@ class MouseController:
         self._curr_y: float = self.screen_height / 2.0
         self._initialized = False
         self._is_mouse_down = False
+        self._filter_x = OneEuroFilter(min_cutoff=1.1, beta=0.03)
+        self._filter_y = OneEuroFilter(min_cutoff=1.1, beta=0.03)
+
+    @property
+    def current_pos(self) -> Tuple[int, int]:
+        """Return the last tracked/smoothed cursor pixel position."""
+        return int(round(self._curr_x)), int(round(self._curr_y))
 
     def map_normalized_to_screen(self, nx: float, ny: float) -> Tuple[int, int]:
-        """Map normalized camera coords [0,1] using frame_margin onto screen pixels."""
-        m = max(0.0, min(self.frame_margin, 0.45))
-        span = max(1.0 - 2.0 * m, 1e-4)
-        rx = min(max((nx - m) / span, 0.0), 1.0)
-        ry = min(max((ny - m) / span, 0.0), 1.0)
+        """Map normalized camera coords [0,1] using ergonomic margins onto screen pixels."""
+        mx = max(0.0, min(self.frame_margin, 0.45))
+        mt = max(0.0, min(self.frame_margin_top, 0.45))
+        mb = max(0.0, min(self.frame_margin_bottom, 0.45))
+        span_x = max(1.0 - 2.0 * mx, 1e-4)
+        span_y = max(1.0 - mt - mb, 1e-4)
+        rx = min(max((nx - mx) / span_x, 0.0), 1.0)
+        ry = min(max((ny - mt) / span_y, 0.0), 1.0)
         tx = int(round(rx * (self.screen_width - 1)))
         ty = int(round(ry * (self.screen_height - 1)))
         return tx, ty
 
     def move_to_normalized(self, nx: float, ny: float) -> Tuple[int, int]:
-        """Smoothly move cursor to normalized camera coordinates."""
+        """Smoothly move cursor to normalized camera coordinates using One-Euro + deadzone."""
         tx, ty = self.map_normalized_to_screen(nx, ny)
+        now = time.monotonic()
         if not self._initialized:
-            self._curr_x, self._curr_y = float(tx), float(ty)
+            self._curr_x = self._filter_x.filter(float(tx), now)
+            self._curr_y = self._filter_y.filter(float(ty), now)
             self._initialized = True
         else:
             dist = math.hypot(tx - self._curr_x, ty - self._curr_y)
             if dist < self.deadzone_px:
                 return int(round(self._curr_x)), int(round(self._curr_y))
-            # Velocity-adaptive smoothing: slow -> very smooth, fast -> snappy
-            speed_factor = min(dist / 160.0, 1.0)
+            fx = self._filter_x.filter(float(tx), now)
+            fy = self._filter_y.filter(float(ty), now)
+            # Blend slightly with velocity cap so jitter stays minimal
+            speed_factor = min(dist / 150.0, 1.0)
             alpha = self.smoothing_min + (self.smoothing_max - self.smoothing_min) * speed_factor
-            self._curr_x += (tx - self._curr_x) * alpha
-            self._curr_y += (ty - self._curr_y) * alpha
+            self._curr_x += (fx - self._curr_x) * max(alpha, 0.45)
+            self._curr_y += (fy - self._curr_y) * max(alpha, 0.45)
 
         px = int(round(self._curr_x))
         py = int(round(self._curr_y))

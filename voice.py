@@ -667,7 +667,30 @@ class VoiceAssistant:
         if act == "summarize_pdf":
             pdf = self._resolve_pdf_from_command(arg)
             return self.ai.summarize_pdf(pdf) if pdf else "Please select or copy a PDF file first."
+        if act == "run_macro":
+            return self.run_macro(arg)
+        if act == "analyze_screen":
+            shot = self.engine.screenshot.capture(filename_prefix="jarvis_vision")
+            return self.ai.analyze_image(shot, arg or "Describe what is on this screen.")
         return None
+
+    def run_macro(self, macro_name: str) -> str:
+        """Execute a multi-step workflow macro from config.macros."""
+        key = macro_name.strip().lower()
+        macros = getattr(self.config, "macros", {})
+        macro = macros.get(key)
+        if not macro:
+            return f"Unknown macro '{macro_name}'. Available: {', '.join(macros.keys())}"
+        steps: list[str] = []
+        for app in macro.get("apps", []):
+            steps.append(self.engine.launcher.open_app(str(app)))
+        if "volume" in macro:
+            v = self.engine.volume.set_volume(int(macro["volume"]))
+            steps.append(f"Volume {v}%")
+        if "brightness" in macro:
+            b = self.engine.brightness.set_brightness(int(macro["brightness"]))
+            steps.append(f"Brightness {b}%")
+        return f"{key.title()} mode activated: " + "; ".join(steps)
 
     def execute_command(self, command: str, speak_response: bool = True) -> str:
         """Route a bilingual command (English, Hindi, Hinglish) to tools or the AI agent."""
@@ -733,6 +756,11 @@ class VoiceAssistant:
         # 3. System Status (Battery / CPU / RAM)
         elif any(k in low for k in ("battery", "cpu", "ram usage", "system status", "system health")):
             response = self.engine.launcher.get_system_status()
+
+        # 3b. Workflow Macros ("coding mode", "study mode", "meeting mode", "relax mode")
+        elif any(f"{m} mode" in low for m in getattr(self.config, "macros", {})):
+            matched = next(m for m in self.config.macros if f"{m} mode" in low)
+            response = self.run_macro(matched)
 
         # 4. Mode switches
         elif "mouse mode" in low:
@@ -860,13 +888,30 @@ class VoiceAssistant:
             val = self.engine.brightness.change_brightness(-15)
             response = f"Brightness set to {val} percent."
 
-        # 14. PDF Summarization
+        # 14. PDF Summarization & Screen Vision AI
         elif "summarize" in low and "pdf" in low:
             pdf_path = self._resolve_pdf_from_command(raw_cmd)
             if pdf_path is None:
                 response = "Please select or copy a PDF file first, or specify its path."
             else:
                 response = self.ai.summarize_pdf(pdf_path)
+        elif any(
+            k in low
+            for k in (
+                "what is on my screen",
+                "what's on my screen",
+                "read my screen",
+                "explain this error",
+                "analyze screen",
+                "screen par kya",
+                "screen dekho",
+            )
+        ):
+            shot = self.engine.screenshot.capture(filename_prefix="jarvis_vision")
+            if self.engine.mouse.dry_run:
+                response = f"[Dry-Run] Analyze screen ({shot.name})"
+            else:
+                response = self.ai.analyze_image(shot, raw_cmd)
 
         # 15. General Agentic AI ("Chalta Firta AI": multi-turn LLM + tool calling + math + live web fallback)
         if response is None:

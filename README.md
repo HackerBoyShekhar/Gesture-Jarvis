@@ -27,10 +27,12 @@ Control your Windows desktop hands-free using animated JARVIS HUD hand gestures,
 ### Mouse Mode (Default)
 | Gesture | Action |
 |---|---|
-| Index finger up | Move cursor smoothly (with neon trail + targeting reticle) |
-| Thumb + Index pinch tap | Left Click |
+| Index finger up | Move cursor smoothly (One-Euro filter + neon trail + targeting reticle) |
+| Thumb + Index pinch tap | Left Click (with Pinch-Freeze cursor lock) |
 | Rapid double pinch | Double Click (auto-snaps to tap 1 pixel to open files/folders) |
 | Thumb + Index pinch hold + move | Drag & Drop files/windows |
+| Dwell Click toggle (`~0.95s`) | Hold cursor still to auto-click without pinching |
+| Pinky finger only up | Mouse-Lift Clutch (pause cursor to reposition hand comfortably) |
 | Index + Middle closed (hold 0.3s) | Right Click |
 | Index + Middle move up/down | Scroll Up / Scroll Down |
 | Index + Middle swipe Left / Right | Undo (`Ctrl+Z`) / Redo (`Ctrl+Y`) |
@@ -56,6 +58,7 @@ Control your Windows desktop hands-free using animated JARVIS HUD hand gestures,
 - **Apps & Folders:** `"Open Chrome"`, `"Open Downloads"`, `"Open this"`, `"Chrome kholo"`, `"Naya folder Project banao"`.
 - **Web & Media:** `"YouTube pe Arijit Singh chalao"`, `"Google pe Python tutorial search karo"`, `"Play music"`, `"Next song"`.
 - **System & Controls:** `"Volume up"`, `"Awaz badhao"`, `"Battery kitni hai"`, `"Take a screenshot"`, `"Merge folders"`, `"Type Hello World"`.
-- **AI & PDF:** `"Summarize this PDF"`, `"250 * 48"`, or ask any question (powered by Gemini / OpenAI / Ollama with live DuckDuckGo web search fallback).
+- **Workflow Macros:** `"Coding mode"`, `"Study mode"`, `"Meeting mode"`, `"Relax mode"`.
+- **Screen Vision & AI & PDF:** `"What is on my screen?"`, `"Explain this error"`, `"Summarize this PDF"`, `"250 * 48"`, or ask any question (powered by Gemini / OpenAI / Ollama with live DuckDuckGo web search fallback).
 
 See [DEMO_GUIDE.md](DEMO_GUIDE.md) for the stage pitch script and technical Q&A guide.

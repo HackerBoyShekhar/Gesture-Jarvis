@@ -66,6 +66,8 @@ class GestureEngine:
             smoothing_max=config.cursor_smoothing_max,
             deadzone_px=config.cursor_deadzone_px,
             dry_run=config.dry_run,
+            frame_margin_top=getattr(config, "frame_margin_top", config.frame_margin),
+            frame_margin_bottom=getattr(config, "frame_margin_bottom", config.frame_margin),
         )
         self.drag_drop = DragDropController(
             mouse=self.mouse,
@@ -110,6 +112,9 @@ class GestureEngine:
         self._hold_start: float = 0.0
         self._cooldowns: Dict[str, float] = {}
         self._keyboard_pinch_active: bool = False
+        self._dwell_anchor: Optional[Tuple[int, int]] = None
+        self._dwell_start: float = 0.0
+        self._dwell_cooldown_until: float = 0.0
 
     def set_mode(self, mode: InteractionMode) -> None:
         if self.mode != mode:
@@ -403,7 +408,11 @@ class GestureEngine:
             return GestureResult(mode=mode, gesture_name="HOLD_CLOSE_KB", hold_progress=prog)
 
         ix, iy = hand.index_tip
-        cx, cy = self.mouse.move_to_normalized(ix, iy)
+        pinch_freeze = getattr(self.config, "pinch_freeze_ratio", 0.52)
+        if self.mouse._initialized and (self._keyboard_pinch_active or hand.thumb_index_ratio <= pinch_freeze):
+            cx, cy = self.mouse.current_pos
+        else:
+            cx, cy = self.mouse.move_to_normalized(ix, iy)
         if self.on_keyboard_hover is not None:
             self.on_keyboard_hover(cx, cy)
 
@@ -432,35 +441,82 @@ class GestureEngine:
             self._prev_scroll_y = None
             self._reset_hold()
             ix, iy = hand.index_tip
-            cx, cy = self.mouse.move_to_normalized(ix, iy)
+            pinch_freeze = getattr(self.config, "pinch_freeze_ratio", 0.52)
+            # Freeze cursor while thumb+index are pinching so bending the index down never misses the target!
+            should_freeze = (
+                self.mouse._initialized
+                and self.drag_drop.state != DragState.DRAGGING
+                and (
+                    self.drag_drop.state == DragState.PINCH_PENDING
+                    or hand.thumb_index_ratio <= pinch_freeze
+                )
+            )
+            if should_freeze:
+                cx, cy = self.mouse.current_pos
+            else:
+                cx, cy = self.mouse.move_to_normalized(ix, iy)
+
             event = self.drag_drop.update(hand.thumb_index_ratio, (cx, cy), now=ts)
 
             action_msg: Optional[str] = None
             g_name = "CURSOR"
+            dwell_progress = 0.0
             if event == "left_click":
                 action_msg = "Left Click"
                 g_name = "LEFT_CLICK"
+                self._dwell_anchor = None
             elif event == "double_click":
                 action_msg = "Double Click"
                 g_name = "DOUBLE_CLICK"
+                self._dwell_anchor = None
             elif event == "drag_start":
                 action_msg = "Drag Started"
                 g_name = "DRAGGING"
+                self._dwell_anchor = None
             elif event == "dragging":
                 g_name = "DRAGGING"
+                self._dwell_anchor = None
             elif event == "drop":
                 action_msg = "Dropped Item"
                 g_name = "DROP"
+                self._dwell_anchor = None
+            elif (
+                getattr(self.config, "enable_dwell_click", False)
+                and self.drag_drop.state == DragState.IDLE
+                and hand.thumb_index_ratio > pinch_freeze
+                and ts >= self._dwell_cooldown_until
+            ):
+                dwell_r = getattr(self.config, "dwell_radius_px", 18.0)
+                dwell_sec = max(getattr(self.config, "dwell_click_seconds", 0.95), 0.2)
+                if self._dwell_anchor is None or math.hypot(cx - self._dwell_anchor[0], cy - self._dwell_anchor[1]) > dwell_r:
+                    self._dwell_anchor = (cx, cy)
+                    self._dwell_start = ts
+                else:
+                    elapsed = ts - self._dwell_start
+                    if elapsed >= dwell_sec:
+                        self.mouse.left_click()
+                        self._dwell_anchor = None
+                        self._dwell_cooldown_until = ts + 1.05
+                        action_msg = "Dwell Click"
+                        g_name = "LEFT_CLICK"
+                        dwell_progress = 1.0
+                    elif elapsed >= 0.15:
+                        dwell_progress = min(elapsed / dwell_sec, 0.99)
+            else:
+                self._dwell_anchor = None
+
             if action_msg:
                 self._emit(action_msg)
             return GestureResult(
                 mode=mode,
                 gesture_name=g_name,
                 action_triggered=action_msg,
+                hold_progress=dwell_progress,
                 dragging=self.drag_drop.is_dragging,
                 cursor_pos=(cx, cy),
             )
 
+        self._dwell_anchor = None
         self.drag_drop.cancel()
 
         # 2. Two Fingers Up (Index + Middle): Undo/Redo Swipe, Scroll, Right Click, or Screenshot (Victory)
@@ -574,6 +630,11 @@ class GestureEngine:
                 self._emit(msg)
                 return GestureResult(mode=mode, gesture_name="TOGGLE_KEYBOARD", action_triggered=msg, hold_progress=1.0)
             return GestureResult(mode=mode, gesture_name="HOLD_KEYBOARD", hold_progress=prog)
+
+        # 7b. Mouse-Lift Clutch (Pinky Only) -> Pause cursor safely so user can reposition hand
+        if f == (0, 0, 0, 0, 1):
+            self._reset_hold()
+            return GestureResult(mode=mode, gesture_name="CLUTCH_PAUSE", cursor_pos=self.mouse.current_pos)
 
         # 8. Closed Fist -> Lock Screen (with 2.0s hold safety)
         if f == (0, 0, 0, 0, 0) and self.config.enable_lock_gesture:
